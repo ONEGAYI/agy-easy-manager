@@ -1,0 +1,4 @@
+interface:
+  display_name: "文件树维护与查询"
+  short_description: "维护 tree.json 文件树，分页查询与比对快照，处理 Git 冲突并校验 AGENTS.md 树块"
+  default_prompt: "使用 $file-tree 维护、查询或比对项目文件树。"

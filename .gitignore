@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+
+# Build & runtime outputs
+dist/
+out/
+coverage/
+*.log
+
+# Local env & secrets
+.env
+.env.*
+!.env.example
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
