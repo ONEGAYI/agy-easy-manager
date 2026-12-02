@@ -11,6 +11,7 @@
 - 规格、设计文档、ADR、术语表、CHANGELOG 及 Git 提交信息/PR 默认使用**中文**。
 - 提交信息采用 `类型: 简述` 格式（`feat` / `fix` / `refactor` / `docs` / `chore` / `style` / `perf` / `test`），**正文必填**，说明做了什么、为什么做及影响范围，多模块变更按列表分条说明；关联 Issue/PR 时在末尾注明（如 `Close #123`）。
 - 已知边界与研究基线见 `docs/research.md`。
+- 模型可见文案（MCP 工具 `description`、`help` 手册、响应 `nextStep` 提示与插件 `rules/AGENTS.md`）以 `docs/agent-copy.md` 为单一事实源，实现代码须原样消费，禁止防御性扩写。
 
 ## Agent skills
 
@@ -38,17 +39,18 @@ agy-easy-manager/
 ├── AGENTS.md   # 仓库 Agent 规则单一事实源
 ├── CLAUDE.md   # Claude 规则入口
 ├── docs/       # 项目调研、规范与决策文档
-│   ├── adr/        # 架构决策记录目录
+│   ├── adr/          # 架构决策记录目录
 │   │   ├── 0001-official-sidecar-gateway.md        # ADR: 官方旁路网关与换模限制
 │   │   ├── 0002-soft-policy-hard-delete-dry-run.md # ADR: 软约束与删除预演确认
 │   │   ├── 0003-node-builtin-sqlite-state.md       # ADR: 内置 SQLite 状态分层
 │   │   ├── 0004-progressive-guidance-exposure.md   # ADR: 工具分级指引暴露
 │   │   └── 0005-gateway-serial-dispatch-queue.md   # ADR: 网关串行派发队列
-│   ├── agents/     # 工程技能仓库配置目录
+│   ├── agent-copy.md # 模型可见文案与指引契约
+│   ├── agents/       # 工程技能仓库配置目录
 │   │   ├── domain.md        # 领域文档消费与布局约定
 │   │   ├── issue-tracker.md # GitHub Issues 票仓操作约定
 │   │   └── triage-labels.md # Issue 分诊五类标签映射表
-│   └── research.md # 远控网关调研与本机探针记录
+│   └── research.md   # 远控网关调研与本机探针记录
 └── GLOSSARY.md # 领域统一术语表
 <!-- file-tree:tree:end -->
 ```
