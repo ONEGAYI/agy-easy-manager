@@ -31,18 +31,25 @@ Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root, created l
 ```
 <!-- file-tree:tree:begin 由脚本渲染，禁止手改 -->
 agy-easy-manager/
-├── .agents/   # 仓库级 Agent 定制目录
+├── .agents/    # 仓库级 Agent 定制目录
 │   └── skills/ # 仓库级 Agent 技能目录
 │       └── file-tree/ # 文件树维护技能与查看器
-├── .gitignore # Git 忽略规则配置
-├── AGENTS.md  # 仓库 Agent 规则单一事实源
-├── CLAUDE.md  # Claude 规则入口
-└── docs/      # 项目调研、规范与决策文档
-    ├── agents/     # 工程技能仓库配置目录
-    │   ├── domain.md        # 领域文档消费与布局约定
-    │   ├── issue-tracker.md # GitHub Issues 票仓操作约定
-    │   └── triage-labels.md # Issue 分诊五类标签映射表
-    └── research.md # 远控网关调研与本机探针记录
+├── .gitignore  # Git 忽略规则配置
+├── AGENTS.md   # 仓库 Agent 规则单一事实源
+├── CLAUDE.md   # Claude 规则入口
+├── docs/       # 项目调研、规范与决策文档
+│   ├── adr/        # 架构决策记录目录
+│   │   ├── 0001-official-sidecar-gateway.md        # ADR: 官方旁路网关与换模限制
+│   │   ├── 0002-soft-policy-hard-delete-dry-run.md # ADR: 软约束与删除预演确认
+│   │   ├── 0003-node-builtin-sqlite-state.md       # ADR: 内置 SQLite 状态分层
+│   │   ├── 0004-progressive-guidance-exposure.md   # ADR: 工具分级指引暴露
+│   │   └── 0005-gateway-serial-dispatch-queue.md   # ADR: 网关串行派发队列
+│   ├── agents/     # 工程技能仓库配置目录
+│   │   ├── domain.md        # 领域文档消费与布局约定
+│   │   ├── issue-tracker.md # GitHub Issues 票仓操作约定
+│   │   └── triage-labels.md # Issue 分诊五类标签映射表
+│   └── research.md # 远控网关调研与本机探针记录
+└── GLOSSARY.md # 领域统一术语表
 <!-- file-tree:tree:end -->
 ```
 
