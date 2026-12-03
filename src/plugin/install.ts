@@ -6,7 +6,7 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { PACKAGE_NAME } from "../version.js";
-import { createPluginManifests, SIDECAR_DIR, SIDECAR_MANIFEST } from "./manifest.js";
+import { createPluginManifests, PLUGIN_LOGO, SIDECAR_DIR, SIDECAR_MANIFEST } from "./manifest.js";
 
 export type InstallStep = "sidecar-withdrawn" | "runtime-synced" | "manifests-written" | "verified" | "sidecar-published";
 
@@ -57,9 +57,9 @@ function normalizePath(path: string): string {
 function assertTargetPath(repoRoot: string, target: string): void {
   if (!relative(repoRoot, target)
     || dirname(target) === target
-    || ["src", "dist", "node_modules"].some((dir) => within(join(repoRoot, dir), target))
+    || ["assets", "src", "dist", "node_modules"].some((dir) => within(join(repoRoot, dir), target))
     || ["dist", "node_modules"].some((dir) => within(join(target, dir), repoRoot))) {
-    throw new Error("安装目标不能覆盖仓库或位于仓库的源码、编译产物或依赖目录内：" + target);
+    throw new Error("安装目标不能覆盖仓库或位于仓库的资源、源码、编译产物或依赖目录内：" + target);
   }
 }
 
@@ -79,7 +79,7 @@ function validateTarget(target: string, includeProdDependencies: boolean): boole
   }
   if (!owned) throw new Error("安装目标非空且不属于 agy-easy-manager：" + target);
 
-  for (const dir of ["dist", "rules", "sidecars", SIDECAR_DIR, ...(includeProdDependencies ? ["node_modules"] : [])]) {
+  for (const dir of ["assets", "dist", "rules", "sidecars", SIDECAR_DIR, ...(includeProdDependencies ? ["node_modules"] : [])]) {
     const path = join(target, dir);
     const existing = lstatSync(path, { throwIfNoEntry: false });
     if (existing && !existing.isDirectory()) throw new Error("安装路径不是普通目录：" + path);
@@ -135,11 +135,11 @@ function productionPackages(root: string): string[] {
   });
 }
 
-function writeFileAtomically(path: string, contents: string): void {
+function writeFileAtomically(path: string, contents: string | Uint8Array): void {
   mkdirSync(dirname(path), { recursive: true });
   const temporary = path + "." + randomUUID() + ".tmp";
   try {
-    writeFileSync(temporary, contents, { encoding: "utf8", flag: "wx" });
+    writeFileSync(temporary, contents, typeof contents === "string" ? { encoding: "utf8", flag: "wx" } : { flag: "wx" });
     renameSync(temporary, path);
   } catch (error) {
     rmSync(temporary, { force: true });
@@ -187,6 +187,8 @@ function installLocked(
       .map((path) => path.slice(0, -3) + ".js"),
   ]);
   requireFiles(sourceDist, runtimeFiles, "；请先执行 npm run build。");
+  requireFiles(repoRoot, [PLUGIN_LOGO]);
+  const logoBytes = readFileSync(join(repoRoot, PLUGIN_LOGO));
   const { name, version, private: isPrivate, type, engines, dependencies } =
     readJson<RuntimePackage>(join(repoRoot, "package.json"));
   const runtimePackage: RuntimePackage = { name, version, private: isPrivate, type, engines, dependencies };
@@ -227,8 +229,9 @@ function installLocked(
   for (const [path, contents] of Object.entries(files)) {
     if (upgrading || path !== "plugin.json") writeFileAtomically(join(target, path), contents);
   }
+  writeFileAtomically(join(target, PLUGIN_LOGO), logoBytes);
   onStep?.("manifests-written");
-  requireFiles(target, ["package.json", ...Object.keys(files)]);
+  requireFiles(target, ["package.json", PLUGIN_LOGO, ...Object.keys(files)]);
   requireFiles(targetDist, runtimeFiles);
   requireFiles(target, packages.map((path) => join(path, "package.json")));
   onStep?.("verified");

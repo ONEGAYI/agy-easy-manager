@@ -1,6 +1,7 @@
 import { PLUGIN_RULES_MD } from "../copy/agent-copy.js";
 import { PACKAGE_NAME, VERSION } from "../version.js";
 
+export const PLUGIN_LOGO = "assets/logo.svg";
 export const SIDECAR_DIR = "sidecars/gateway";
 export const SIDECAR_MANIFEST = SIDECAR_DIR + "/sidecar.json";
 
@@ -18,6 +19,7 @@ export function createPluginManifests(version = VERSION) {
         displayName: "AGY Easy Manager",
         version,
         description: "零侵入 Antigravity 本地会话管理网关插件，支持跨项目发现、三层结构化阅读、受控发信排队与两阶段安全删除。",
+        logo: PLUGIN_LOGO,
         author: { name: "ONEGAYI" },
         repository: "https://github.com/ONEGAYI/agy-easy-manager",
       }),
