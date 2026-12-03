@@ -9,7 +9,9 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json && tsc -p test/tsconfig.json",
     "typecheck": "tsc --noEmit",
-    "test": "npm run build && node scripts/test.mjs"
+    "test": "npm run build && node scripts/test.mjs",
+    "install-plugin": "npm run build && node scripts/install-plugin.mjs",
+    "smoke:real-host": "npm run build && node scripts/smoke-real-host.mjs"
   },
   "imports": {
     "#app/*": "./dist/*.js"
