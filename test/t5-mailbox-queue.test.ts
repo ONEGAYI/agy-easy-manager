@@ -1,0 +1,497 @@
+import assert from "node:assert/strict";
+import { unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { formatEnvelopeBody, parseEnvelopeHeader, type EnvelopeEvent } from "#app/domain/mailbox";
+import { startGateway, type GatewayOptions, type RunningGateway } from "#app/gateway/server";
+import { readAgentCopySpec } from "./fixtures/agent-copy-spec.js";
+import { assertNoCsrf, createFakeAntigravityHost, FAKE_CSRF_TOKEN } from "./fixtures/fake-antigravity-host.js";
+
+const PROJECT_A = "3a595501-491f-422e-88ea-41dc4b451ba5";
+const PROJECT_B = "7d105ded-0000-4000-8000-000000000001";
+const OUTSIDE = "outside-of-project";
+const [LOCAL, CROSS, UNBOUND, EMPTY, NEW_RUNNING, SENDER] = "abcdef".split("").map(
+  (prefix) => prefix + "1000000-1234-4567-89ab-cdef01234567",
+);
+const spec = readAgentCopySpec();
+
+type Payload = Record<string, unknown>;
+
+async function setup(t: TestContext, options: Partial<GatewayOptions> = {}) {
+  const fixture = await createFakeAntigravityHost();
+  const logs: string[] = [];
+  const gateways: RunningGateway[] = [];
+  const start = async () => {
+    const gateway = await startGateway({
+      pluginDataDir: fixture.pluginDataDir, host: fixture.host, csrfToken: FAKE_CSRF_TOKEN,
+      logger: (line) => logs.push(line), ...options,
+    });
+    gateways.push(gateway);
+    return gateway;
+  };
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [fileURLToPath(new URL("../mcp/cli.js", import.meta.url))],
+    env: fixture.env,
+    stderr: "pipe",
+  });
+  const stderr: Buffer[] = [];
+  transport.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk));
+  const client = new Client({ name: "t5-mailbox-contract", version: "1.0.0" });
+  t.after(async () => {
+    try {
+      try {
+        try {
+          await client.close();
+        } finally {
+          for (const gateway of gateways.reverse()) await gateway.close();
+        }
+      } finally {
+        await fixture.close();
+      }
+    } finally {
+      assertNoCsrf(Buffer.concat(stderr).toString("utf8"));
+      assertNoCsrf(logs.join("\n"));
+    }
+  });
+
+  fixture.conversations = [
+    { id: LOCAL, metadata: { projectId: PROJECT_A }, annotations: { title: "本项目接收方" }, state: { runState: "RUN_STATE_IDLE" } },
+    { id: CROSS, metadata: { projectId: PROJECT_B }, annotations: { title: "跨项目接收方" }, state: { runState: "RUN_STATE_IDLE" } },
+    { id: UNBOUND, state: { runState: "RUN_STATE_IDLE" } },
+    { id: EMPTY, metadata: { projectId: PROJECT_B }, state: { runState: "RUN_STATE_IDLE" } },
+    { id: NEW_RUNNING, metadata: { projectId: PROJECT_A }, state: { runState: "RUN_STATE_RUNNING" } },
+    { id: SENDER, metadata: { projectId: PROJECT_A }, state: { runState: "RUN_STATE_IDLE" } },
+  ];
+  for (const id of [LOCAL, CROSS, UNBOUND]) fixture.writeTranscript(id);
+  const gateway = await start();
+  await client.connect(transport);
+
+  async function call(name: string, args: Payload = {}, expectedError?: string): Promise<Payload> {
+    const result = await client.callTool({ name, arguments: args }, undefined, { timeout: 5_000 });
+    assertNoCsrf(JSON.stringify(result));
+    const payload = result.structuredContent as Payload | undefined;
+    assert.ok(payload, name + " did not return structuredContent");
+    assert.equal(result.isError ?? false, expectedError !== undefined, JSON.stringify(payload));
+    assert.equal(payload.code, expectedError);
+    assert.deepEqual(result.content, [{ type: "text", text: JSON.stringify(payload) }]);
+    if (expectedError === "INVALID_ARGUMENT") {
+      assert.equal(payload.nextStep, spec.templates["参数校验错误兜底"].replace("{{toolName}}", name));
+    }
+    return payload;
+  }
+
+  const setRunState = (id: string, runState: NonNullable<(typeof fixture.conversations)[number]["state"]>["runState"]) => {
+    const item = fixture.conversations.find((conversation) => conversation.id === id)!;
+    item.state = { ...item.state, runState };
+  };
+  return { fixture, gateway, start, client, call, setRunState, logs };
+}
+
+function expectStep(result: Payload, label: string) {
+  const expected = spec.templates[label]?.replace("{{threadId}}", String(result.threadId))
+    .replace("{{position}}", String(result.position));
+  assert.equal(typeof expected, "string", label);
+  assert.equal(result.nextStep, expected);
+  assert.ok([...(result.nextStep as string)].length <= 120);
+}
+
+test("发信以目标 Project 派发，保留信封头；明确拦截 0 轮空会话", async (t) => {
+  const { fixture, call } = await setup(t);
+  fixture.wakeOnDelivery = true;
+  fixture.writeTranscript(CROSS, '\nnot json\n{}\n{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"开始"}\n');
+  for (const [to, id, projectId, fromConversationId] of [
+    [LOCAL, LOCAL, PROJECT_A, SENDER],
+    ["跨项目接收方", CROSS, PROJECT_B, SENDER],
+    [UNBOUND.slice(0, 8), UNBOUND, OUTSIDE, undefined],
+  ] as const) {
+    const content = " 请同步结论。\n第二行保留  ";
+    const result = await call("send_message", { to, title: "状态同步", content, fromConversationId });
+    assert.equal(result.deliveryStatus, "dispatched");
+    assert.equal(result.targetConversationId, id);
+    assert.equal(result.targetProjectId, projectId);
+    assert.equal(result.targetRunState, "RUN_STATE_IDLE");
+    assert.equal(result.hopCount, 1);
+    assert.equal(result.queuedCount, 0);
+    assert.match(String(result.threadId), /^thr_/);
+    assert.match(String(result.messageId), /^env_/);
+    expectStep(result, '`send_message` (`dispatched`)');
+    const delivery = fixture.deliveries.at(-1)!;
+    assert.deepEqual(delivery, {
+      recipientId: id, projectId, title: "状态同步",
+      content: [
+        "[agy-easy-manager envelope]",
+        "messageId: " + result.messageId,
+        "threadId: " + result.threadId,
+        "fromConversationId: " + (fromConversationId ?? "none"),
+        "hopCount: 1", "---", content,
+      ].join("\n"),
+    });
+    assert.equal(fixture.conversations.find((item) => item.id === id)?.state?.runState, "RUN_STATE_RUNNING");
+  }
+  for (const transcript of [undefined, '\nnot json\nnull\n[]\n{}\n{"step_index":0}\n']) {
+    if (transcript !== undefined) fixture.writeTranscript(EMPTY, transcript);
+    const rejected = await call("send_message", { to: EMPTY, content: "不可派发" }, "UNINITIALIZED_CONVERSATION");
+    assert.match(String(rejected.error), /0 轮.*无法跨会话唤醒/);
+  }
+  assert.equal(fixture.deliveries.length, 3);
+  assert.equal((await call("gateway_status")).queuedEnvelopeCount, 0);
+
+  const db = new DatabaseSync(join(fixture.pluginDataDir, "gateway.sqlite"), { readOnly: true });
+  try {
+    assert.equal(db.prepare("SELECT count(*) AS n FROM mailbox_threads").get()?.n, 3);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM envelopes WHERE status = 'dispatched' AND dispatched_at IS NOT NULL").get()?.n, 3);
+  } finally {
+    db.close();
+  }
+});
+
+const messageIds = (payload: Payload) => (payload.envelopes as Payload[]).map(({ messageId }) => messageId);
+const threadIds = (payload: Payload) => (payload.threads as Payload[]).map(({ threadId }) => threadId);
+
+test("忙时默认入队，拒发带状态和队长，替换不跨线程/目标也不插队", async (t) => {
+  const { call, setRunState, fixture } = await setup(t);
+  setRunState(CROSS, "RUN_STATE_RUNNING");
+  setRunState(LOCAL, "RUN_STATE_CANCELLING");
+  const a = await call("send_message", { to: CROSS, content: "旧方案", fromConversationId: SENDER });
+  const b = await call("send_message", { to: CROSS, content: "另一线程" });
+  const repeat = await call("send_message", { to: CROSS, threadId: a.threadId, content: "旧方案补充" });
+  const otherTarget = await call("send_message", {
+    to: LOCAL, threadId: a.threadId, content: "另一目标", ifBusy: "replace_pending",
+  });
+  assert.equal(otherTarget.deliveryStatus, "queued");
+  assert.deepEqual([a.position, b.position, repeat.position, otherTarget.position], [1, 2, 3, 1]);
+  assert.equal(a.deliveryStatus, "queued");
+  assert.equal(a.queuedCount, 1);
+  expectStep(a, '`send_message` (`queued`)');
+
+  const rejected = await call("send_message", { to: CROSS, content: "拒发", ifBusy: "reject" }, "TARGET_BUSY");
+  assert.equal(rejected.targetRunState, "RUN_STATE_RUNNING");
+  assert.equal(rejected.queuedCount, 3);
+  await call("send_message", {
+    to: CROSS, threadId: a.threadId, content: "旧方案", ifBusy: "replace_pending",
+  }, "DUPLICATE_MESSAGE");
+  const replacement = await call("send_message", {
+    to: CROSS, threadId: a.threadId, content: "仅执行新版", ifBusy: "replace_pending",
+  });
+  assert.equal(replacement.deliveryStatus, "replaced");
+  assert.equal(replacement.hopCount, 4);
+  assert.equal(replacement.position, 2);
+  assert.equal(replacement.queuedCount, 2);
+  expectStep(replacement, '`send_message` (`replaced`)');
+
+  assert.deepEqual(messageIds(await call("manage_queue", { mode: "queue", conversation: CROSS.slice(0, 8) })),
+    [b.messageId, replacement.messageId]);
+  assert.deepEqual(messageIds(await call("manage_queue", { mode: "queue", conversation: LOCAL })),
+    [otherTarget.messageId]);
+  assert.equal((await call("gateway_status")).queuedEnvelopeCount, 3);
+  assert.equal(fixture.deliveries.length, 0);
+
+  const detail = await call("manage_queue", { mode: "thread_detail", threadId: a.threadId });
+  assert.equal((detail.thread as Payload).threadId, a.threadId);
+  assert.deepEqual((detail.envelopes as Payload[]).map(({ messageId, status, hopCount }) => [messageId, status, hopCount]), [
+    [a.messageId, "replaced", 1], [repeat.messageId, "replaced", 2], [otherTarget.messageId, "queued", 3],
+    [replacement.messageId, "queued", 4],
+  ]);
+
+  const cancelled = await call("manage_queue", { mode: "cancel", envelopeId: b.messageId });
+  assert.equal((cancelled.envelope as Payload).status, "cancelled");
+  const terminal = await call("manage_queue", { mode: "cancel", envelopeId: b.messageId }, "ENVELOPE_NOT_CANCELLABLE");
+  assert.equal(terminal.status, "cancelled");
+  assert.equal((await call("gateway_status")).queuedEnvelopeCount, 2);
+  await call("manage_queue", { mode: "cancel", envelopeId: "env_missing" }, "NOT_FOUND");
+
+  await call("manage_project_alias", { action: "set", alias: "项目乙", projectId: PROJECT_B });
+  const filters = { mode: "threads", project: "项目乙", conversation: "跨项目接收方", pageSize: 1 };
+  const page1 = await call("manage_queue", filters);
+  assert.equal(threadIds(page1).length, 1);
+  assert.equal(typeof page1.nextPageToken, "string");
+  expectStep(page1, '`manage_queue` (`threads`)');
+  const page2 = await call("manage_queue", { ...filters, pageToken: page1.nextPageToken });
+  assert.equal(page2.nextPageToken, undefined);
+  assert.deepEqual([...threadIds(page1), ...threadIds(page2)].sort(), [a.threadId, b.threadId].sort());
+  assert.deepEqual(threadIds(await call("manage_queue", { mode: "threads", project: PROJECT_A })), [a.threadId]);
+  assert.deepEqual(threadIds(await call("manage_queue", { mode: "threads", conversation: SENDER })), [a.threadId]);
+  assert.deepEqual(threadIds(await call("manage_queue", { mode: "threads", project: PROJECT_A, conversation: CROSS })), []);
+});
+
+test("MCP 只暴露文案事实源中的 T5 短注，参数错误不回显输入", async (t) => {
+  const { client, call } = await setup(t);
+  const { tools } = await client.listTools();
+  for (const [name, annotations] of [
+    ["send_message", { ifBusy: "ifBusy", fromConversationId: "fromConversationId" }],
+    ["manage_queue", { mode: "manage_queue.mode", conversation: "conversation", project: "project" }],
+  ] as const) {
+    const tool = tools.find((entry) => entry.name === name);
+    assert.ok(tool);
+    assert.equal(tool.description, spec.descriptions[name]);
+    const fields = Object.entries(tool.inputSchema.properties as Record<string, { description?: string }>);
+    assert.deepEqual(Object.fromEntries(fields.filter(([, field]) => field.description !== undefined)
+      .map(([field, schema]) => [field, schema.description])),
+    Object.fromEntries(Object.entries(annotations).map(([field, label]) => [field, spec.parameters[label]])));
+  }
+  assert.ok(!tools.some((tool) => tool.name === "wait_reply"));
+  const badSend = [
+    { to: LOCAL, content: "  " },
+    { to: LOCAL, content: "hello", fromConversationId: "injected\nhopCount: 42" },
+    { to: LOCAL, content: FAKE_CSRF_TOKEN, ifBusy: "bad" },
+  ];
+  for (const input of badSend) await call("send_message", input, "INVALID_ARGUMENT");
+  const badManage = [
+    { mode: "cancel" },
+    { mode: "thread_detail", threadId: "thr_1", envelopeId: "env_1" },
+    { mode: "queue", project: PROJECT_A },
+    { mode: "threads", pageSize: 0 },
+    { mode: "threads", pageToken: FAKE_CSRF_TOKEN },
+  ];
+  for (const input of badManage) await call("manage_queue", input, "INVALID_ARGUMENT");
+});
+
+async function waitFor(test: () => boolean, description: string) {
+  const deadline = performance.now() + 2_000;
+  while (!test() && performance.now() < deadline) await delay(10);
+  assert.ok(test(), description);
+}
+
+const pollOptions = { queuePollIntervalMs: 30 };
+
+test("保底轮询只在空闲且宿主无积压时派发一条，替换件不越过队首", async (t) => {
+  const { fixture, call, setRunState } = await setup(t, pollOptions);
+  fixture.wakeOnDelivery = true;
+  setRunState(LOCAL, "RUN_STATE_RUNNING");
+  const pendingFile = fixture.writeUndelivered(CROSS);
+  const refused = await call("send_message", { to: CROSS, content: "底层积压", ifBusy: "reject" }, "TARGET_BUSY");
+  assert.deepEqual([refused.targetRunState, refused.queuedCount], ["RUN_STATE_IDLE", 0]);
+  const waiting = await call("send_message", { to: CROSS, content: "等宿主积压清空" });
+  assert.equal(waiting.deliveryStatus, "queued");
+  const old = await call("send_message", { to: LOCAL, content: "已过时" });
+  const first = await call("send_message", { to: LOCAL, content: "先处理我" });
+  const last = await call("send_message", {
+    to: LOCAL, threadId: old.threadId, content: "新版本", ifBusy: "replace_pending",
+  });
+  assert.equal(last.position, 2);
+  setRunState(LOCAL, "RUN_STATE_IDLE");
+  await waitFor(() => fixture.deliveries.length >= 1, "空闲目标没有被保底轮询唤醒");
+  assert.ok(fixture.deliveries[0].content.includes("messageId: " + first.messageId + "\n"));
+  const checks = (id: string) => fixture.conversationCalls.filter(({ method, body }) =>
+    method === "GetConversation" && (body as { conversationId?: string }).conversationId === id).length;
+  const localChecks = checks(LOCAL), crossChecks = checks(CROSS);
+  await waitFor(() => checks(LOCAL) > localChecks && checks(CROSS) > crossChecks, "未观察到下一轮宿主检查");
+  assert.equal(fixture.deliveries.length, 1, "运行中的目标和有底层积压的目标均不能收到第二条");
+  assert.equal((await call("gateway_status")).queuedEnvelopeCount, 2);
+  const terminal = await call("manage_queue", { mode: "cancel", envelopeId: first.messageId }, "ENVELOPE_NOT_CANCELLABLE");
+  assert.equal(terminal.status, "dispatched");
+
+  setRunState(LOCAL, "RUN_STATE_IDLE");
+  await waitFor(() => fixture.deliveries.length >= 2, "目标重新空闲后没有派发队尾");
+  assert.ok(fixture.deliveries[1].content.includes("messageId: " + last.messageId + "\n"));
+  unlinkSync(pendingFile);
+  await waitFor(() => fixture.deliveries.length >= 3, "清空 undelivered 后没有继续派发");
+  assert.ok(fixture.deliveries[2].content.includes("messageId: " + waiting.messageId + "\n"));
+  assert.ok(!fixture.deliveries.some(({ content }) => content.includes("messageId: " + old.messageId + "\n")));
+  assert.equal((await call("gateway_status")).queuedEnvelopeCount, 0);
+});
+
+test("手动出队不重入、在途信封不可撤回或替换，订阅收到已提交的状态", async (t) => {
+  const { fixture, gateway, call, setRunState } = await setup(t, { queuePollIntervalMs: 60_000 });
+  const events: EnvelopeEvent[] = [];
+  const unsubscribe = gateway.mailbox.onEnvelopeEvent((event) => { events.push(event); });
+  setRunState(LOCAL, "RUN_STATE_RUNNING");
+  const first = await call("send_message", { to: LOCAL, fromConversationId: SENDER, content: "正在发送" });
+  const second = await call("send_message", { to: LOCAL, threadId: first.threadId, content: "待发旧版" });
+  setRunState(LOCAL, "RUN_STATE_IDLE");
+  const release = Promise.withResolvers<void>();
+  let started = 0;
+  fixture.beforeDelivery = () => { started++; return release.promise; };
+  const inflight = gateway.mailbox.drainTarget(LOCAL);
+  let revised: Payload;
+  try {
+    await waitFor(() => started === 1, "队首未进入宿主派发");
+    await gateway.mailbox.drainTarget(LOCAL.toUpperCase());
+    assert.equal(started, 1);
+    const refused = await call("send_message", { to: LOCAL, content: "不可插队", ifBusy: "reject" }, "TARGET_BUSY");
+    assert.deepEqual([refused.targetRunState, refused.queuedCount], ["RUN_STATE_IDLE", 2]);
+    await call("manage_queue", { mode: "cancel", envelopeId: first.messageId }, "ENVELOPE_NOT_CANCELLABLE");
+    revised = await call("send_message", {
+      to: LOCAL, threadId: first.threadId, content: "替换待发旧版", ifBusy: "replace_pending",
+    });
+    assert.equal(revised.deliveryStatus, "replaced");
+    assert.deepEqual(messageIds(await call("manage_queue", { mode: "queue" })), [first.messageId, revised.messageId]);
+  } finally {
+    release.resolve();
+    await inflight;
+  }
+  assert.equal(fixture.deliveries.length, 1);
+  const delivery = fixture.deliveries[0].content;
+  const header = {
+    messageId: String(first.messageId), threadId: String(first.threadId), fromConversationId: SENDER, hopCount: 1,
+  };
+  assert.equal(formatEnvelopeBody(header, "正在发送"), delivery);
+  assert.deepEqual(parseEnvelopeHeader(delivery.replaceAll("\n", "\r\n")), header);
+  assert.equal(parseEnvelopeHeader("引用信封\n" + delivery), null);
+  assert.equal(parseEnvelopeHeader(delivery.replace("hopCount: 1", "hopCount: 0")), null);
+  assert.equal(parseEnvelopeHeader(delivery.split("\n正在发送")[0]), null);
+
+  await call("manage_queue", { mode: "cancel", envelopeId: revised.messageId });
+  assert.deepEqual(events.map(({ type, envelope }) => [type, envelope.messageId, envelope.status]), [
+    ["enqueued", first.messageId, "queued"], ["enqueued", second.messageId, "queued"],
+    ["replaced", second.messageId, "replaced"], ["enqueued", revised.messageId, "queued"],
+    ["dispatched", first.messageId, "dispatched"], ["cancelled", revised.messageId, "cancelled"],
+  ]);
+  const replaced = events.find((event) => event.type === "replaced")!;
+  assert.equal(replaced.replacementMessageId, revised.messageId);
+  unsubscribe();
+  await call("send_message", { to: LOCAL, content: "订阅已取消" });
+  assert.equal(events.length, 6);
+});
+
+test("跳数沿线程跨目标累计；60 秒频控、30 秒去重不计已撤回或被替换的信封", async (t) => {
+  let now = Date.parse("2026-12-01T12:00:00.000Z");
+  const { fixture, call, setRunState } = await setup(t, { mailboxOptions: { now: () => now }, queuePollIntervalMs: 60_000 });
+  setRunState(LOCAL, "RUN_STATE_RUNNING");
+  setRunState(CROSS, "RUN_STATE_RUNNING");
+  const initial = await call("send_message", { to: LOCAL, content: "hello" });
+  for (let hop = 2; hop <= 5; hop++) {
+    const { hopCount } = await call("send_message", {
+      to: hop % 2 ? LOCAL : CROSS, threadId: initial.threadId, content: hop === 2 ? "hello" : "跳数 " + hop,
+    });
+    assert.equal(hopCount, hop);
+  }
+  await call("send_message", { to: CROSS, threadId: initial.threadId, content: "第六跳" }, "HOP_LIMIT_EXCEEDED");
+  const history = await call("manage_queue", { mode: "thread_detail", threadId: initial.threadId });
+  assert.equal((history.envelopes as Payload[]).length, 5);
+  assert.equal((history.envelopes as Payload[])[0].contentHash, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
+
+  // NEW_RUNNING 没有转录，但首轮已启动，应当可以入队。
+  const queued = [];
+  for (let n = 0; n < 6; n++) {
+    queued.push(await call("send_message", { to: NEW_RUNNING, content: "消息 " + n }));
+  }
+  await call("send_message", { to: NEW_RUNNING, content: "消息 0", title: "新标题" }, "DUPLICATE_MESSAGE");
+  await call("send_message", { to: NEW_RUNNING, content: "不同内容" }, "RATE_LIMITED");
+  assert.equal(threadIds(await call("manage_queue", { mode: "threads", conversation: NEW_RUNNING })).length, 6);
+  const revised = await call("send_message", {
+    to: NEW_RUNNING, threadId: queued[0].threadId, content: "新版", ifBusy: "replace_pending",
+  });
+  assert.equal(revised.deliveryStatus, "replaced");
+  assert.equal(revised.queuedCount, 6);
+  await call("manage_queue", { mode: "cancel", envelopeId: queued[1].messageId });
+  assert.equal((await call("send_message", { to: NEW_RUNNING, content: "消息 1" })).queuedCount, 6);
+  now += 30_001;
+  await call("send_message", { to: NEW_RUNNING, content: "消息 2" }, "RATE_LIMITED");
+  now += 30_000;
+  assert.equal((await call("send_message", { to: NEW_RUNNING, content: "消息 2" })).deliveryStatus, "queued");
+  assert.equal(fixture.deliveries.length, 0);
+});
+
+test("派发失败写入终态，错误及日志不含宿主 CSRF", async (t) => {
+  const { fixture, call, logs, gateway } = await setup(t, { queuePollIntervalMs: 60_000 });
+  fixture.beforeDelivery = () => { throw new Error("宿主输出：" + FAKE_CSRF_TOKEN); };
+  const result = await call("send_message", { to: LOCAL, content: "故障探针" }, "DISPATCH_FAILED");
+  const history = await call("manage_queue", { mode: "thread_detail", threadId: result.threadId });
+  const [envelope] = history.envelopes as Payload[];
+  assert.equal(envelope.messageId, result.messageId);
+  assert.equal(envelope.status, "failed");
+  assert.equal(envelope.dispatchedAt, null);
+  assert.equal((await call("gateway_status")).queuedEnvelopeCount, 0);
+  assert.ok(logs.some((line) => line.includes("[REDACTED]")));
+  await gateway.mailbox.drainTarget(LOCAL);
+  assert.equal(fixture.agentApiCalls.filter(({ args }) => args[0] === "send-message").length, 1);
+});
+
+test("关闭停止轮询，重启后的 Gateway 继续派发持久化待发信封", async (t) => {
+  const { fixture, gateway, start, call, setRunState } = await setup(t, pollOptions);
+  setRunState(LOCAL, "RUN_STATE_RUNNING");
+  const queued = await call("send_message", { to: LOCAL, content: "重启后继续" });
+  const checks = fixture.conversationCalls.length;
+  await waitFor(() => fixture.conversationCalls.length > checks, "关闭前应有保底轮询");
+  await gateway.close();
+  setRunState(LOCAL, "RUN_STATE_IDLE");
+  const atClose = fixture.conversationCalls.length;
+  await delay(pollOptions.queuePollIntervalMs * 3);
+  assert.equal(fixture.conversationCalls.length, atClose, "关闭后不能再探测宿主");
+  assert.equal(fixture.deliveries.length, 0);
+
+  await start();
+  await waitFor(() => fixture.deliveries.length === 1, "重启丢失待发信封");
+  assert.equal(parseEnvelopeHeader(fixture.deliveries[0].content)?.messageId, queued.messageId);
+  assert.equal((await call("send_message", { to: CROSS, content: "换握手后首次发信" })).deliveryStatus, "dispatched");
+  assert.equal((await call("gateway_status")).queuedEnvelopeCount, 0);
+});
+
+test("首轮未写入有效步骤前不会出队唤醒", async (t) => {
+  const { fixture, gateway, call, setRunState } = await setup(t, { queuePollIntervalMs: 60_000 });
+  const queued = await call("send_message", { to: NEW_RUNNING, content: "等首轮初始化" });
+  assert.equal(queued.deliveryStatus, "queued");
+  setRunState(NEW_RUNNING, "RUN_STATE_IDLE");
+  await gateway.mailbox.drainTarget(NEW_RUNNING);
+  assert.equal(fixture.deliveries.length, 0);
+  assert.deepEqual(messageIds(await call("manage_queue", { mode: "queue" })), [queued.messageId]);
+  fixture.writeTranscript(NEW_RUNNING);
+  await gateway.mailbox.drainTarget(NEW_RUNNING);
+  assert.equal(parseEnvelopeHeader(fixture.deliveries[0].content)?.messageId, queued.messageId);
+});
+
+test("关闭时在途派发停止等待，未确认的信封不自动重派", async (t) => {
+  const { fixture, gateway, call, setRunState } = await setup(t, { queuePollIntervalMs: 60_000, shutdownTimeoutMs: 150 });
+  setRunState(LOCAL, "RUN_STATE_RUNNING");
+  const queued = await call("send_message", { to: LOCAL, content: "等待宿主确认" });
+  setRunState(LOCAL, "RUN_STATE_IDLE");
+  const resume = Promise.withResolvers<void>();
+  let dispatchStarted = false;
+  fixture.beforeDelivery = async () => {
+    dispatchStarted = true;
+    await resume.promise;
+    throw new Error("宿主取消");
+  };
+  const draining = gateway.mailbox.drainTarget(LOCAL).catch((error: unknown) => error);
+  try {
+    await waitFor(() => dispatchStarted, "派发没有开始");
+    const closed = await Promise.race([gateway.close().then(() => true), delay(750, false, { ref: false })]);
+    assert.equal(closed, true, "宿主未响应取消时，关闭不能无限等待");
+    const db = new DatabaseSync(join(fixture.pluginDataDir, "gateway.sqlite"), { readOnly: true });
+    try {
+      assert.equal(db.prepare("SELECT status FROM envelopes WHERE message_id = ?").get(String(queued.messageId))?.status, "failed");
+    } finally {
+      db.close();
+    }
+  } finally {
+    resume.resolve();
+    await draining;
+  }
+});
+
+test("HTTP 信箱与队列路由按 read/write scope 授权", async (t) => {
+  const reader = "t5-read-only", writer = "t5-write-only";
+  const { gateway, call, setRunState, fixture } = await setup(t, {
+    scopedTokens: [{ token: reader, scopes: ["read"] }, { token: writer, scopes: ["write"] }],
+  });
+  setRunState(LOCAL, "RUN_STATE_RUNNING");
+  const queued = await call("send_message", { to: LOCAL, content: "仅写权限能够取消" });
+  const base = "http://127.0.0.1:" + gateway.handshake.port;
+  async function http(path: string, token: string, method = "GET", body?: object) {
+    const response = await fetch(base + path, {
+      method,
+      headers: { Authorization: "Bearer " + token, ...(body && { "Content-Type": "application/json" }) },
+      body: body && JSON.stringify(body),
+    });
+    assertNoCsrf(await response.text());
+    return response.status;
+  }
+  for (const path of ["/v1/queue", "/v1/threads", "/v1/threads/" + queued.threadId]) {
+    assert.equal(await http(path, reader), 200);
+    assert.equal(await http(path, writer), 403);
+    assert.equal(await http(path, FAKE_CSRF_TOKEN), 401);
+  }
+  assert.equal(await http("/v1/messages/send", reader, "POST", { to: CROSS, content: "不可写" }), 403);
+  const cancelPath = "/v1/queue/" + queued.messageId + "/cancel";
+  assert.equal(await http(cancelPath, reader, "POST"), 403);
+  assert.equal(await http(cancelPath, writer, "POST"), 200);
+  assert.equal((await call("gateway_status")).queuedEnvelopeCount, 0);
+  assert.equal(fixture.deliveries.length, 0);
+});

@@ -83,7 +83,7 @@ test("Stdio MCP、真实 Gateway、SQLite 与本地 LS 构成 T1 闭环", async 
     return status as Record<string, unknown>;
   };
 
-  await t.test("tools/list 仅注册五个已实现工具，description 逐字一致", async () => {
+  await t.test("tools/list 仅注册七个已实现工具，description 逐字一致", async () => {
     const { tools } = await client.listTools();
     assertNoCsrf(JSON.stringify(tools));
     assert.deepEqual(tools.map(({ name, description }) => ({ name, description })), [
@@ -92,6 +92,8 @@ test("Stdio MCP、真实 Gateway、SQLite 与本地 LS 构成 T1 闭环", async 
       { name: "list_projects", description: spec.descriptions.list_projects },
       { name: "list_conversations", description: spec.descriptions.list_conversations },
       { name: "manage_project_alias", description: spec.descriptions.manage_project_alias },
+      { name: "send_message", description: spec.descriptions.send_message },
+      { name: "manage_queue", description: spec.descriptions.manage_queue },
     ]);
     assert.deepEqual(tools[0].inputSchema.properties, { tool: { type: "string" } });
     assert.equal(tools[0].inputSchema.additionalProperties, false);

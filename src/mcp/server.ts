@@ -8,6 +8,7 @@ import {
 } from "../copy/agent-copy.js";
 import { conversationFilters, projectAliasInput, projectFilters, projectIdInput } from "../domain/discovery-contract.js";
 import { DomainError } from "../domain/errors.js";
+import { manageQueueAction, manageQueueInput, sendMessageInput } from "../domain/mailbox-contract.js";
 import { createTextMatcher } from "../domain/search.js";
 import { createRedactor } from "../security/redaction.js";
 import { PACKAGE_NAME, VERSION } from "../version.js";
@@ -30,6 +31,15 @@ const inputs = {
     action: z.enum(["list", "set", "remove"]),
     alias: projectAliasInput.optional(),
     projectId: projectIdInput.optional(),
+  }),
+  send_message: sendMessageInput.extend({
+    ifBusy: sendMessageInput.shape.ifBusy.describe(PARAM_DESCRIPTIONS.ifBusy),
+    fromConversationId: sendMessageInput.shape.fromConversationId.describe(PARAM_DESCRIPTIONS.fromConversationId),
+  }),
+  manage_queue: manageQueueInput.extend({
+    mode: manageQueueInput.shape.mode.describe(PARAM_DESCRIPTIONS["manage_queue.mode"]),
+    conversation: manageQueueInput.shape.conversation.describe(PARAM_DESCRIPTIONS.conversation),
+    project: manageQueueInput.shape.project.describe(PARAM_DESCRIPTIONS.project),
   }),
 };
 type ExposedTool = keyof typeof inputs;
@@ -78,7 +88,7 @@ export function createMcpServer(client: GatewayClient): Server {
       if (error instanceof DomainError) {
         if (error.code === "INVALID_ARGUMENT") return invalidArgument(toolName);
         return jsonResult({
-          error: error.message, code: error.code, ...(error.candidates && { candidates: error.candidates }),
+          error: error.message, code: error.code, ...(error.candidates && { candidates: error.candidates }), ...error.details,
         }, true);
       }
       return jsonResult({ error: "GATEWAY_UNAVAILABLE", code: "GATEWAY_UNAVAILABLE" }, true);
@@ -142,6 +152,16 @@ export function createMcpServer(client: GatewayClient): Server {
           return fromGateway("manage_project_alias", () => client.manageProjectAlias({ action, alias }));
         }
         return invalidArgument("manage_project_alias");
+      }
+      case "send_message": {
+        const parsed = inputs.send_message.safeParse(args);
+        if (!parsed.success) return invalidArgument("send_message");
+        return fromGateway("send_message", () => client.sendMessage(parsed.data));
+      }
+      case "manage_queue": {
+        const parsed = manageQueueAction.safeParse(args);
+        if (!parsed.success) return invalidArgument("manage_queue");
+        return fromGateway("manage_queue", () => client.manageQueue(parsed.data));
       }
       default:
         throw new McpError(ErrorCode.InvalidParams, "Unknown tool");

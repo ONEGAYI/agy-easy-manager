@@ -4,11 +4,21 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { projectAliasInput, projectAliasRecord, projectIdInput, type ProjectAliasRecord } from "../domain/discovery-contract.js";
 import { DomainError } from "../domain/errors.js";
+import { envelopeRecord, mailboxThread, type Envelope, type EnvelopeStatus, type MailboxThread } from "../domain/mailbox-contract.js";
 
 export type { ProjectAliasRecord } from "../domain/discovery-contract.js";
 
 const DEFAULT_BUSY_TIMEOUT = "PRAGMA busy_timeout = 2000";
 const ALIAS_FIELDS = "alias, project_id AS projectId, created_at AS createdAt, updated_at AS updatedAt";
+const THREAD_FIELDS = "thread_id AS threadId, subject, created_at AS createdAt, updated_at AS updatedAt";
+const ENVELOPE_FIELDS = `message_id AS messageId, thread_id AS threadId, from_conversation_id AS fromConversationId,
+  to_conversation_id AS toConversationId, to_project_id AS toProjectId, title, content, content_hash AS contentHash,
+  hop_count AS hopCount, status, queue_order AS queueOrder, created_at AS createdAt, updated_at AS updatedAt,
+  dispatched_at AS dispatchedAt`;
+
+type NewEnvelope = Pick<Envelope,
+  "messageId" | "threadId" | "toConversationId" | "toProjectId" | "content" | "contentHash" | "hopCount" | "createdAt"
+> & { fromConversationId?: string; title?: string };
 
 function validatedAlias(alias: string): string {
   const result = projectAliasInput.safeParse(alias);
@@ -52,6 +62,10 @@ const SCHEMA = `
     dispatched_at TEXT
   );
   CREATE INDEX IF NOT EXISTS envelopes_status_idx ON envelopes(status);
+  CREATE INDEX IF NOT EXISTS envelopes_target_order_idx ON envelopes(to_conversation_id, queue_order);
+  CREATE INDEX IF NOT EXISTS envelopes_thread_hop_idx ON envelopes(thread_id, hop_count);
+  CREATE INDEX IF NOT EXISTS envelopes_target_recent_idx ON envelopes(to_conversation_id, created_at)
+    WHERE status NOT IN ('cancelled', 'replaced');
   CREATE TABLE IF NOT EXISTS dry_run_tokens (
     token_hash TEXT PRIMARY KEY NOT NULL,
     target_ids_json TEXT NOT NULL,
@@ -111,14 +125,181 @@ export class GatewayDatabase {
     return Number(this.#db.prepare("DELETE FROM project_aliases WHERE alias = ?").run(validatedAlias(alias)).changes) > 0;
   }
 
-  countQueuedEnvelopes(): number {
-    return Number(this.#db.prepare("SELECT count(*) AS count FROM envelopes WHERE status = 'queued'").get()?.count);
+  createThread({ threadId, subject, createdAt }: { threadId: string; subject?: string; createdAt: string }): MailboxThread {
+    return mailboxThread.parse(this.#db.prepare(
+      `INSERT INTO mailbox_threads (thread_id, subject, created_at, updated_at) VALUES (?, ?, ?, ?) RETURNING ${THREAD_FIELDS}`,
+    ).get(threadId, subject ?? null, createdAt, createdAt));
   }
 
-  // 协调同一 PLUGIN_DATA 下实例的同步握手文件操作，不跨 await 持锁。
-  withWriteLock(operation: () => void): void {
+  getThread(threadId: string): MailboxThread | undefined {
+    const row = this.#db.prepare(`SELECT ${THREAD_FIELDS} FROM mailbox_threads WHERE thread_id = ?`).get(threadId);
+    return row && mailboxThread.parse(row);
+  }
+
+  listThreads({ projectId, conversationId, pageSize = 20, pageToken }: {
+    projectId?: string; conversationId?: string; pageSize?: number; pageToken?: string;
+  } = {}): { threads: MailboxThread[]; nextPageToken?: string } {
+    const filters: string[] = [];
+    const params: string[] = [];
+    if (projectId !== undefined || conversationId !== undefined) {
+      const related = ["e.thread_id = mailbox_threads.thread_id"];
+      if (projectId !== undefined) {
+        related.push("e.to_project_id = ?");
+        params.push(projectId);
+      }
+      if (conversationId !== undefined) {
+        related.push("(e.to_conversation_id = ? OR e.from_conversation_id = ?)");
+        params.push(conversationId, conversationId);
+      }
+      filters.push(`EXISTS (SELECT 1 FROM envelopes e WHERE ${related.join(" AND ")})`);
+    }
+    if (pageToken !== undefined) {
+      const [createdAt, threadId] = pageToken.slice(3).split("/");
+      filters.push("(created_at, thread_id) < (?, ?)");
+      params.push(createdAt, threadId);
+    }
+    // 按不可变创建时间和 ID 翻页；状态流转不会移动分页锚点。
+    const where = filters.length ? "WHERE " + filters.join(" AND ") : "";
+    const rows = this.#db.prepare(`
+      SELECT ${THREAD_FIELDS} FROM mailbox_threads ${where} ORDER BY created_at DESC, thread_id DESC LIMIT ?
+    `).all(...params, pageSize + 1);
+    const threads = rows.slice(0, pageSize).map((row) => mailboxThread.parse(row));
+    const last = threads.at(-1);
+    return { threads, ...(last && rows.length > pageSize && { nextPageToken: `t1.${last.createdAt}/${last.threadId}` }) };
+  }
+
+  listThreadEnvelopes(threadId: string): Envelope[] {
+    return this.#db.prepare(`
+      SELECT ${ENVELOPE_FIELDS} FROM envelopes WHERE thread_id = ? ORDER BY hop_count, created_at, message_id
+    `).all(threadId).map((row) => envelopeRecord.parse(row));
+  }
+
+  listQueuedEnvelopes({ conversationId }: { conversationId?: string } = {}): Envelope[] {
+    const filter = conversationId === undefined ? "" : "AND to_conversation_id = ?";
+    return this.#db.prepare(`
+      SELECT ${ENVELOPE_FIELDS} FROM envelopes WHERE status = 'queued' ${filter} ORDER BY queue_order, created_at, message_id
+    `).all(...(conversationId === undefined ? [] : [conversationId])).map((row) => envelopeRecord.parse(row));
+  }
+
+  getNextQueuedEnvelope(conversationId: string): Envelope | undefined {
+    const row = this.#db.prepare(`
+      SELECT ${ENVELOPE_FIELDS} FROM envelopes WHERE status = 'queued' AND to_conversation_id = ?
+      ORDER BY queue_order, created_at, message_id LIMIT 1
+    `).get(conversationId);
+    return row && envelopeRecord.parse(row);
+  }
+
+  listTargetsWithQueuedEnvelopes(): string[] {
+    return this.#db.prepare("SELECT DISTINCT to_conversation_id FROM envelopes WHERE status = 'queued'")
+      .all().map(({ to_conversation_id }) => String(to_conversation_id));
+  }
+
+  countQueuedEnvelopes(conversationId?: string): number {
+    const sql = "SELECT count(*) AS count FROM envelopes WHERE status = 'queued'";
+    return Number(conversationId === undefined ? this.#db.prepare(sql).get()?.count
+      : this.#db.prepare(sql + " AND to_conversation_id = ?").get(conversationId)?.count);
+  }
+
+  insertEnvelope(input: NewEnvelope): { envelope: Envelope; position: number } {
+    return this.#write(() => {
+      const { messageId, threadId, fromConversationId, toConversationId, toProjectId, title, content, contentHash, hopCount, createdAt } = input;
+      const envelope = envelopeRecord.parse(this.#db.prepare(`
+        INSERT INTO envelopes (
+          message_id, thread_id, from_conversation_id, to_conversation_id, to_project_id, title, content, content_hash,
+          hop_count, status, queue_order, created_at, updated_at
+        )
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', coalesce(max(queue_order), 0) + 1, ?, ?
+          FROM envelopes WHERE to_conversation_id = ?
+        RETURNING ${ENVELOPE_FIELDS}
+      `).get(messageId, threadId, fromConversationId ?? null, toConversationId, toProjectId, title ?? null, content,
+        contentHash, hopCount, createdAt, createdAt, toConversationId));
+      this.#touchThread(threadId, createdAt);
+      return { envelope, position: this.countQueuedEnvelopes(toConversationId) };
+    });
+  }
+
+  replacePendingEnvelope({ threadId, toConversationId, newEnvelope, inFlightMessageId }: {
+    threadId: string;
+    toConversationId: string;
+    newEnvelope: Omit<NewEnvelope, "threadId" | "toConversationId">;
+    inFlightMessageId?: string;
+  }) {
+    return this.#write(() => {
+      const replacedEnvelopes = this.#db.prepare(`
+        UPDATE envelopes SET status = 'replaced', updated_at = ?
+        WHERE thread_id = ? AND to_conversation_id = ? AND status = 'queued' AND message_id IS NOT ?
+        RETURNING ${ENVELOPE_FIELDS}
+      `).all(newEnvelope.createdAt, threadId, toConversationId, inFlightMessageId ?? null)
+        .map((row) => envelopeRecord.parse(row));
+      const inserted = this.insertEnvelope({ ...newEnvelope, threadId, toConversationId });
+      return { ...inserted, replaced: replacedEnvelopes.length > 0, replacedEnvelopes };
+    });
+  }
+
+  markEnvelopeDispatched(messageId: string, dispatchedAt: string): Envelope | undefined {
+    return this.#setQueuedEnvelopeStatus(messageId, "dispatched", dispatchedAt);
+  }
+
+  markEnvelopeFailed(messageId: string, failedAt = new Date().toISOString()): Envelope | undefined {
+    return this.#setQueuedEnvelopeStatus(messageId, "failed", failedAt);
+  }
+
+  cancelQueuedEnvelope(messageId: string, cancelledAt = new Date().toISOString()): Envelope {
+    return this.#write(() => {
+      const cancelled = this.#setQueuedEnvelopeStatus(messageId, "cancelled", cancelledAt);
+      if (cancelled) return cancelled;
+      const row = this.#db.prepare("SELECT status FROM envelopes WHERE message_id = ?").get(messageId);
+      if (!row) throw new DomainError("NOT_FOUND", "未找到 Envelope");
+      throw new DomainError("ENVELOPE_NOT_CANCELLABLE", "只能撤回尚未派发的排队信封", undefined, { status: String(row.status) });
+    });
+  }
+
+  getThreadMaxHopCount(threadId: string): number {
+    return Number(this.#db.prepare("SELECT coalesce(max(hop_count), 0) AS n FROM envelopes WHERE thread_id = ?").get(threadId)?.n);
+  }
+
+  countRecentEnvelopesToTarget(toConversationId: string, sinceIso: string): number {
+    return Number(this.#db.prepare(`
+      SELECT count(*) AS n FROM envelopes
+      WHERE to_conversation_id = ? AND status NOT IN ('cancelled', 'replaced') AND created_at >= ?
+    `).get(toConversationId, sinceIso)?.n);
+  }
+
+  hasRecentDuplicateEnvelope({ toConversationId, contentHash, sinceIso }: {
+    toConversationId: string; contentHash: string; sinceIso: string;
+  }): boolean {
+    return this.#db.prepare(`
+      SELECT 1 FROM envelopes
+      WHERE to_conversation_id = ? AND status NOT IN ('cancelled', 'replaced') AND created_at >= ? AND content_hash = ?
+      LIMIT 1
+    `).get(toConversationId, sinceIso, contentHash) !== undefined;
+  }
+
+  #touchThread(threadId: string, time: string): void {
+    this.#db.prepare("UPDATE mailbox_threads SET updated_at = max(updated_at, ?) WHERE thread_id = ?").run(time, threadId);
+  }
+
+  #setQueuedEnvelopeStatus(messageId: string, status: Extract<EnvelopeStatus, "dispatched" | "failed" | "cancelled">, time: string) {
+    return this.#write(() => {
+      const row = this.#db.prepare(`
+        UPDATE envelopes SET status = ?, updated_at = ?, dispatched_at = ?
+        WHERE message_id = ? AND status = 'queued' RETURNING ${ENVELOPE_FIELDS}
+      `).get(status, time, status === "dispatched" ? time : null, messageId);
+      if (!row) return undefined;
+      const envelope = envelopeRecord.parse(row);
+      this.#touchThread(envelope.threadId, time);
+      return envelope;
+    });
+  }
+
+  #write<T>(operation: () => T): T {
+    return this.#db.isTransaction ? operation() : this.withWriteLock(operation);
+  }
+
+  // 同步事务；不跨 await 持锁。
+  withWriteLock<T>(operation: () => T): T {
     this.#db.exec("BEGIN IMMEDIATE");
-    this.#finishWriteLock(operation);
+    return this.#finishWriteLock(operation);
   }
 
   async withWriteLockRetry(operation: () => void, { timeoutMs, retryDelayMs }: { timeoutMs: number; retryDelayMs: number }): Promise<void> {
@@ -143,10 +324,11 @@ export class GatewayDatabase {
     this.#finishWriteLock(operation);
   }
 
-  #finishWriteLock(operation: () => void): void {
+  #finishWriteLock<T>(operation: () => T): T {
     try {
-      operation();
+      const result = operation();
       this.#db.exec("COMMIT");
+      return result;
     } catch (error) {
       try {
         if (this.#db.isTransaction) this.#db.exec("ROLLBACK");

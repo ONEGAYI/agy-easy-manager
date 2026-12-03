@@ -5,31 +5,44 @@ import {
   type ConversationFilters, type ProjectAliasAction, type ProjectFilters,
 } from "../domain/discovery-contract.js";
 import { DomainError, domainErrorCodes } from "../domain/errors.js";
+import {
+  cancelEnvelopeResult, queueResult, sendMessageResult, threadDetailResult, threadsResult,
+  type ManageQueueAction, type SendMessageInput,
+} from "../domain/mailbox-contract.js";
 import { readHandshake, type GatewayHandshake } from "../gateway/handshake.js";
 import { gatewayStatusSchema, type GatewayStatus } from "../gateway/status.js";
 import { LoopbackTransportError, requestLoopbackJson, type LoopbackMethod } from "../security/loopback-http.js";
 import { createRedactor } from "../security/redaction.js";
 
-class RetryHandshake extends Error {}
+class RetryHandshake extends Error {
+  constructor(message: string, readonly outcomeUnknown = false) { super(message); }
+}
 
-const gatewayBusinessStatuses = [400, 404, 409, 413, 503];
+const gatewayBusinessStatuses = [400, 404, 409, 413, 429, 502, 503];
 const gatewayError = z.object({
   error: z.string(),
   code: z.enum(domainErrorCodes),
   candidates: z.array(z.record(z.string(), z.unknown())).optional(),
+  targetRunState: z.string().nullable().optional(),
+  queuedCount: z.number().int().nonnegative().optional(),
+  status: z.string().optional(),
+  messageId: z.string().optional(),
+  threadId: z.string().optional(),
 });
 const projectsResult = z.object({ projects: z.array(projectSummary) });
 const aliasListResult = z.object({ aliases: z.array(projectAliasRecord) });
 const aliasSetResult = z.object({ alias: projectAliasRecord });
 const aliasRemoveResult = z.object({ removed: z.boolean() });
 
-type JsonRequest<T> = { schema: z.ZodType<T>; method?: LoopbackMethod; body?: object; label?: string };
+type JsonRequest<T> = {
+  schema: z.ZodType<T>; method?: LoopbackMethod; body?: object; label?: string; replayOnTransportError?: boolean;
+};
 
 function sameConnection(a: GatewayHandshake, b: GatewayHandshake): boolean {
   return a.host === b.host && a.port === b.port && a.token === b.token;
 }
 
-function withQuery(path: string, filters: ProjectFilters | ConversationFilters): string {
+function withQuery(path: string, filters: Record<string, unknown>): string {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(filters)) {
     if (value !== undefined) params.set(key, Array.isArray(value) ? JSON.stringify(value) : String(value));
@@ -54,15 +67,15 @@ async function send<T>(connection: GatewayHandshake, target: string, options: Js
       timeoutMs: 30_000,
     });
   } catch (error) {
-    if (error instanceof LoopbackTransportError) throw new RetryHandshake("Gateway connection failed");
+    if (error instanceof LoopbackTransportError) throw new RetryHandshake("Gateway connection failed", true);
     throw new Error(`Invalid ${label} response`);
   }
   if (!response.ok) {
     if (response.status === 401) throw new RetryHandshake("Gateway token rejected");
     const parsed = gatewayError.safeParse(response.body);
     if (parsed.success) {
-      const { error, code, candidates } = JSON.parse(redact.json(parsed.data)) as z.infer<typeof gatewayError>;
-      throw new DomainError(code, error, candidates);
+      const { error, code, candidates, ...details } = JSON.parse(redact.json(parsed.data)) as z.infer<typeof gatewayError>;
+      throw new DomainError(code, error, candidates, details);
     }
     throw new Error(`${label} HTTP ${response.status}`);
   }
@@ -105,13 +118,15 @@ export class GatewayClient {
 
   async requestJson<T>(target: string, options: JsonRequest<T>): Promise<T> {
     try {
-      const used = this.#connection ?? await this.#waitForHandshake();
+      // 变更信箱状态前读最新握手；连接中断后不能假定操作尚未落库。
+      const used = (options.replayOnTransportError === false ? undefined : this.#connection) ?? await this.#waitForHandshake();
       if (!used) throw new Error("Gateway handshake unavailable or invalid");
-      this.#connection ??= used;
+      this.#connection = used;
       try {
         return await send(used, target, options, this.#redact);
       } catch (error) {
         if (!(error instanceof RetryHandshake)) throw error;
+        if (error.outcomeUnknown && options.replayOnTransportError === false) throw error;
         const latest = await this.#waitForHandshake(used);
         if (!latest) throw error;
         this.#connection = latest;
@@ -133,6 +148,29 @@ export class GatewayClient {
 
   listConversations(filters: ConversationFilters = {}) {
     return this.requestJson(withQuery("/v1/conversations", filters), { schema: conversationListing });
+  }
+
+  sendMessage(input: SendMessageInput) {
+    return this.requestJson("/v1/messages/send", {
+      method: "POST", body: input, schema: sendMessageResult, replayOnTransportError: false,
+    });
+  }
+
+  manageQueue(action: ManageQueueAction) {
+    switch (action.mode) {
+      case "queue":
+        return this.requestJson(withQuery("/v1/queue", { conversation: action.conversation }), { schema: queueResult });
+      case "threads": {
+        const { mode: _, ...filters } = action;
+        return this.requestJson(withQuery("/v1/threads", filters), { schema: threadsResult });
+      }
+      case "thread_detail":
+        return this.requestJson("/v1/threads/" + encodeURIComponent(action.threadId), { schema: threadDetailResult });
+      case "cancel":
+        return this.requestJson("/v1/queue/" + encodeURIComponent(action.envelopeId) + "/cancel", {
+          method: "POST", schema: cancelEnvelopeResult, replayOnTransportError: false,
+        });
+    }
   }
 
   manageProjectAlias(action: ProjectAliasAction) {
