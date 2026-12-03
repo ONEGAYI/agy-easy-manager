@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -21,7 +22,7 @@ test("Gateway 状态库建立六张表、使用 WAL，并在升级旧信封 sche
       project_aliases: "alias project_id created_at updated_at",
       mailbox_threads: "thread_id subject created_at updated_at",
       envelopes: "message_id thread_id from_conversation_id to_conversation_id to_project_id title content content_hash hop_count status queue_order created_at updated_at dispatched_at dispatch_owner dispatched_through_hop replaced_by",
-      target_barriers: "conversation_id execution_num blocked_at seen_running",
+      target_barriers: "conversation_id active execution_num last_cleared_execution_num blocked_at seen_running",
       dry_run_tokens: "token_hash target_ids_json target_set_hash expires_at consumed_at created_at",
       audit_logs: "id action actor_conversation_id target_ids_json detail_json created_at",
     };
@@ -62,7 +63,7 @@ test("Gateway 状态库建立六张表、使用 WAL，并在升级旧信封 sche
   }
 });
 
-test("SQLite 屏障只按代次或无代次时的时间更新，旧探测不改变新屏障", (t) => {
+test("R4-B1 SQLite 严格按代次更新屏障；无号屏障按时间清除，旧探测不改变新屏障", (t) => {
   const directories = createFixtureDirectories();
   const state = new GatewayDatabase(directories.pluginDataDir);
   t.after(() => { state.close(); directories.remove(); });
@@ -73,19 +74,18 @@ test("SQLite 屏障只按代次或无代次时的时间更新，旧探测不改�
   const observed = state.getTargetBarrier(target)!;
   assert.equal(observed.seenRunning, true);
   assert.equal(state.setTargetBarrier(target, { executionNum: 1, blockedAt: later }), false);
-  assert.equal(state.setTargetBarrier(target, { executionNum: 3, blockedAt: earlier }), false);
   assert.equal(state.setTargetBarrier(target, { blockedAt: later }), false);
   assert.deepEqual(state.getTargetBarrier(target), observed);
 
-  assert.ok(state.setTargetBarrier(target, { executionNum: 3, blockedAt: later }));
+  assert.ok(state.setTargetBarrier(target, { executionNum: 3, blockedAt: earlier }));
   state.markTargetBarrierRunning(target, observed);
   state.clearTargetBarrierAfterObservedRun(target);
-  assert.deepEqual(state.getTargetBarrier(target), { executionNum: 3, blockedAt: later, seenRunning: false });
+  assert.deepEqual(state.getTargetBarrier(target), { executionNum: 3, blockedAt: earlier, seenRunning: false });
   state.markTargetBarrierRunning(target);
   state.clearTargetBarrierAfterObservedRun(target, observed);
-  state.clearTargetBarrierOnStop(target, { observedAt: current });
-  assert.equal(state.getTargetBarrier(target)?.seenRunning, true);
   state.clearTargetBarrierOnStop(target, { observedAt: later });
+  assert.equal(state.getTargetBarrier(target)?.seenRunning, true);
+  state.clearTargetBarrierOnStop(target, { executionNum: 3, observedAt: later });
   assert.equal(state.getTargetBarrier(target), undefined);
 
   state.setTargetBarrier(target, { blockedAt: current });
@@ -93,6 +93,45 @@ test("SQLite 屏障只按代次或无代次时的时间更新，旧探测不改�
   assert.equal(state.getTargetBarrier(target)?.executionNum, null);
   state.clearTargetBarrierOnStop(target, { executionNum: 4, observedAt: current });
   assert.equal(state.getTargetBarrier(target), undefined);
+  state.clearTargetBarrierOnStop(target, { executionNum: 5, observedAt: later });
+  state.clearTargetBarrierOnStop(target, { executionNum: 4, observedAt: later });
+  assert.equal(state.setTargetBarrier(target, { executionNum: 5, blockedAt: later }), false);
+  assert.ok(state.setTargetBarrier(target, { executionNum: 6, blockedAt: later }));
+});
+
+test("R4-B1 旧屏障表幂等迁移，保留生效屏障和重启后的已完成代次", (t) => {
+  const { pluginDataDir, remove } = createFixtureDirectories();
+  t.after(remove);
+  mkdirSync(pluginDataDir);
+  const blockedAt = "2026-12-03T10:00:00.000Z";
+  const legacy = new DatabaseSync(join(pluginDataDir, "gateway.sqlite"));
+  try {
+    legacy.exec(`CREATE TABLE target_barriers (
+      conversation_id TEXT PRIMARY KEY NOT NULL, execution_num INTEGER, blocked_at TEXT NOT NULL,
+      seen_running INTEGER NOT NULL DEFAULT 0
+    )`);
+    legacy.prepare("INSERT INTO target_barriers VALUES ('c1', 3, ?, 1)").run(blockedAt);
+  } finally {
+    legacy.close();
+  }
+  const migrated = new GatewayDatabase(pluginDataDir);
+  try {
+    assert.deepEqual(migrated.getTargetBarrier("c1"), { executionNum: 3, blockedAt, seenRunning: true });
+    migrated.clearTargetBarrierAfterObservedRun("c1");
+  } finally {
+    migrated.close();
+  }
+  const reopened = new GatewayDatabase(pluginDataDir);
+  try {
+    assert.equal(reopened.getTargetBarrier("c1"), undefined);
+    assert.equal(reopened.setTargetBarrier("c1", { executionNum: 3, blockedAt }), false);
+    assert.equal(reopened.setTargetBarrier("c1", { executionNum: 2, blockedAt }), false);
+    assert.ok(reopened.setTargetBarrier("c1", { executionNum: 4, blockedAt }));
+    reopened.clearTargetBarrierOnStop("c2", { executionNum: 7, observedAt: blockedAt });
+    assert.equal(reopened.setTargetBarrier("c2", { executionNum: 7, blockedAt }), false, "无生效屏障时也要记住完成代次");
+  } finally {
+    reopened.close();
+  }
 });
 
 test("SQLite 自动回滚时保留原始约束错误，连接仍能开启事务", (t) => {

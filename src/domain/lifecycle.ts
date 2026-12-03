@@ -15,6 +15,8 @@ import { readCompactTranscriptLines } from "./message-view.js";
 type LifecycleOptions = { signal?: AbortSignal; now?: () => number; onAuditError?: (intentAuditId: number, error: unknown) => void };
 type LifecycleState = Pick<GatewayDatabase,
   "createDryRunToken" | "assertDryRunTokenUsable" | "consumeDryRunToken" | "appendAuditLog" | "withWriteLockRetry">;
+type ConfirmedDeleteResult = Extract<DeleteConversationResult, { dryRun: false }>;
+type DeleteOutcome = { id: string; status: "deleted" } | { id: string; status: "failed" | "unknown"; error: string };
 const AUDIT_WRITE_RETRY = { timeoutMs: 3_000, retryDelayMs: 25 };
 
 const sha256 = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
@@ -48,7 +50,7 @@ function deleteFailure(error: unknown): string {
 }
 
 export class ConversationLifecycle {
-  readonly #pendingAudits = new Set<Promise<void>>();
+  readonly #pendingDeletes = new Set<Promise<ConfirmedDeleteResult>>();
 
   constructor(
     private readonly host: AntigravityHost,
@@ -100,14 +102,14 @@ export class ConversationLifecycle {
     return this.directory.summarizeConversation(updated);
   }
 
-  async deleteConversation(input: unknown): Promise<DeleteConversationResult> {
+  async deleteConversation(input: unknown, signal = this.options.signal): Promise<DeleteConversationResult> {
     const { conversations, confirmToken } = parseInput(deleteConversationInput, input);
     const tokenHash = confirmToken === undefined ? undefined : sha256(confirmToken);
-    const { signal, now = Date.now } = this.options;
+    const { now = Date.now } = this.options;
     const targets = new Map<string, ConversationSummary>();
     try {
       for (const identifier of conversations) {
-        const item = await this.directory.resolveConversation(identifier);
+        const item = await this.directory.resolveConversation(identifier, signal);
         const id = item.id.toLowerCase();
         if (!targets.has(id)) targets.set(id, item);
       }
@@ -124,7 +126,7 @@ export class ConversationLifecycle {
     const targetIds = summaries.map(({ id }) => id);
 
     if (tokenHash === undefined) {
-      const preview = await this.#preview(summaries);
+      const preview = await this.#preview(summaries, signal);
       signal?.throwIfAborted();
       const issuedAt = now();
       const ttlSeconds = DELETE_DRY_RUN_TTL_SECONDS;
@@ -140,53 +142,69 @@ export class ConversationLifecycle {
     }
 
     const intentAuditId = this.database.consumeDryRunToken({ tokenHash, targetSetHash, targetIds, now });
-    const deletedIds: string[] = [];
-    const failed: Array<{ id: string; error: string }> = [];
-    const outcomes: Array<{ id: string; status: "deleted" | "failed" | "unknown"; error?: string }> = [];
-    for (const id of targetIds) {
-      const attempted = !signal?.aborted;
+    // 先登记整次结算，再发出第一个宿主调用。
+    const pending = Promise.resolve().then(() => this.#settleDelete(intentAuditId, targetIds, signal));
+    this.#pendingDeletes.add(pending);
+    try {
+      return await pending;
+    } finally {
+      this.#pendingDeletes.delete(pending);
+    }
+  }
+
+  async #settleDelete(intentAuditId: number, targetIds: string[], signal?: AbortSignal): Promise<ConfirmedDeleteResult> {
+    const outcomes: DeleteOutcome[] = [];
+    const unknown = (id: string): DeleteOutcome => ({ id, status: "unknown", error: deleteFailure(undefined) });
+    const stopped = Promise.withResolvers<false>();
+    const abort = () => stopped.resolve(false);
+    signal?.addEventListener("abort", abort, { once: true });
+    let result: ConfirmedDeleteResult;
+    try {
+      for (const id of targetIds) {
+        if (signal?.aborted) break;
+        try {
+          const deletion = this.host.callConversationService("DeleteConversation", { conversationId: id }, signal);
+          // 宿主不响应取消时，也必须有界地结算，迟到的响应不会触发重放或改变审计。
+          const confirmed = await Promise.race([deletion.then(() => true), stopped.promise]);
+          outcomes.push(confirmed ? { id, status: "deleted" } : unknown(id));
+        } catch (error) {
+          outcomes.push({ id, status: error instanceof ConversationServiceHttpError ? "failed" : "unknown", error: deleteFailure(error) });
+        }
+      }
+    } finally {
+      signal?.removeEventListener("abort", abort);
+      for (const id of targetIds.slice(outcomes.length)) outcomes.push(unknown(id));
+      const deletedIds = outcomes.flatMap(({ id, status }) => status === "deleted" ? [id] : []);
+      const failed = outcomes.flatMap((outcome) => outcome.status === "deleted" ? [] : [{ id: outcome.id, error: outcome.error }]);
+      const detail = { deletedIds, ...(failed.length > 0 && { failed }) };
+      result = { dryRun: false, ...detail };
+      // 终态审计不受取消影响，只重试获取写锁。
       try {
-        signal?.throwIfAborted();
-        await this.host.callConversationService("DeleteConversation", { conversationId: id }, signal);
-        deletedIds.push(id);
-        outcomes.push({ id, status: "deleted" });
+        await this.database.withWriteLockRetry(() => {
+          this.database.appendAuditLog({
+            action: "delete_conversation", targetIds, detail: { phase: "result", intentAuditId, ...detail, outcomes },
+          });
+        }, AUDIT_WRITE_RETRY);
       } catch (error) {
-        const result = { id, error: deleteFailure(error) };
-        failed.push(result);
-        outcomes.push({ ...result, status: !attempted || error instanceof ConversationServiceHttpError ? "failed" : "unknown" });
+        this.options.onAuditError?.(intentAuditId, error);
+        result.auditPendingId = intentAuditId;
       }
     }
-    const detail = { deletedIds, ...(failed.length > 0 && { failed }) };
-    // 停机不取消终态审计；只重试获取写锁，不重放已经发生的宿主删除。
-    const audit = this.database.withWriteLockRetry(() => {
-      this.database.appendAuditLog({
-        action: "delete_conversation", targetIds, detail: { phase: "result", intentAuditId, ...detail, outcomes },
-      });
-    }, AUDIT_WRITE_RETRY);
-    this.#pendingAudits.add(audit);
-    try {
-      await audit;
-    } catch (error) {
-      this.options.onAuditError?.(intentAuditId, error);
-      return { dryRun: false, ...detail, auditPendingId: intentAuditId };
-    } finally {
-      this.#pendingAudits.delete(audit);
-    }
-    return { dryRun: false, ...detail };
+    return result;
   }
 
-  async settlePendingAudits(): Promise<void> {
-    await Promise.allSettled(this.#pendingAudits);
+  async settlePendingDeletes(): Promise<void> {
+    await Promise.allSettled(this.#pendingDeletes);
   }
 
-  async #preview(summaries: readonly ConversationSummary[]): Promise<DryRunTarget[]> {
+  async #preview(summaries: readonly ConversationSummary[], signal?: AbortSignal): Promise<DryRunTarget[]> {
     const targets: DryRunTarget[] = [];
     for (const { id, title, summary, projectId, workspacePaths, runState, updateTime, pinned, starred } of summaries) {
       const risks: DryRunTarget["risks"] = [];
       if (runState === "RUN_STATE_RUNNING") risks.push("running");
       if (pinned) risks.push("pinned");
       if (starred) risks.push("starred");
-      const turnCount = await countTurns(this.host.appDataDir, id, this.options.signal);
+      const turnCount = await countTurns(this.host.appDataDir, id, signal);
       targets.push({ id, title, summary, projectId, workspacePaths, runState, updateTime, turnCount, risks });
     }
     return targets;

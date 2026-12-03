@@ -116,10 +116,7 @@ test("监听成功后才发布 Gateway 握手；旧实例退出不删除新实�
   assert.equal(existsSync(path), false);
 });
 
-test("握手文件只授予当前用户访问权限", async (t) => {
-  const { fixture, start } = await setup(t);
-  await start();
-  const path = join(fixture.pluginDataDir, "gateway.json");
+function assertPrivateCredentialFile(path: string, aclPath: string) {
   if (process.platform !== "win32") {
     assert.equal(statSync(path).mode & 0o777, 0o600);
     return;
@@ -130,14 +127,32 @@ test("握手文件只授予当前用户访问权限", async (t) => {
   const sid = /"(S-1-[\d-]+)"\s*$/.exec(whoami)?.[1];
   assert.ok(sid, "whoami should report the current user SID");
   // /save 输出 SDDL，可跨 Windows 系统语言检查所有 ACE。
-  const aclPath = join(fixture.appDataDir, "gateway-acl.txt");
   execFileSync(join(system32, "icacls.exe"), [path, "/save", aclPath], { stdio: "ignore" });
   const [, dacl] = readFileSync(aclPath, "utf16le").trim().split(/\r?\n/);
-  assert.match(dacl, /^D:P/, "gateway.json must not inherit ACLs");
+  assert.match(dacl, /^D:P/, "credential file must not inherit ACLs");
   const sddlAliases = new Map([["S-1-5-18", "SY"], ["S-1-5-19", "LS"], ["S-1-5-20", "NS"]]);
   const currentUser = sddlAliases.get(sid) ?? sid;
   assert.deepEqual(dacl.match(/\([^)]*\)/g), [`(A;;FA;;;${currentUser})`],
     "only the current user may have an ACE; no Everyone, Users or Authenticated Users");
+}
+
+test("R4-B2 握手与令牌文件均为私有 ACL；接班者先退出时保留祖先及共享 scoped 令牌", async (t) => {
+  const { fixture, start } = await setup(t);
+  const first = await start();
+  const successor = await start();
+  const handshakePath = join(fixture.pluginDataDir, "gateway.json");
+  const tokensPath = join(fixture.pluginDataDir, "gateway-tokens.json");
+  assertPrivateCredentialFile(handshakePath, join(fixture.appDataDir, "gateway-acl.txt"));
+  await successor.close();
+  assert.equal(existsSync(handshakePath), false);
+  assert.ok(existsSync(tokensPath), "祖先仍存活，令牌文件不能随握手删除");
+  assertPrivateCredentialFile(tokensPath, join(fixture.appDataDir, "tokens-acl.txt"));
+  const { tokens } = JSON.parse(readFileSync(tokensPath, "utf8")) as { tokens: { pid: number; token: string }[] };
+  assert.equal(tokens.length, 3);
+  assert.ok(tokens.every(({ pid }) => pid === process.pid));
+  assert.ok([first.handshake.token, READ_TOKEN, WRITE_TOKEN].every((value) => tokens.some(({ token }) => token === value)));
+  await first.close();
+  assert.equal(existsSync(tokensPath), false);
 });
 
 test("Sidecar CLI 按固定端口更换握手，SIGTERM 关闭监听并清理文件", { timeout: 10_000 }, async (t) => {

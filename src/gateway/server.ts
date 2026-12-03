@@ -12,7 +12,7 @@ import { createRedactor } from "../security/redaction.js";
 import { GatewayDatabase } from "../state/database.js";
 import { VERSION } from "../version.js";
 import { issueGatewayToken, TokenRegistry, type ScopedToken } from "./auth.js";
-import { publishHandshake, readLivePreviousTokens, removeOwnedHandshake, type GatewayHandshake } from "./handshake.js";
+import { publishHandshake, registerGatewayTokens, removeOwnedHandshake, type GatewayHandshake } from "./handshake.js";
 import { discoveryRoutes } from "./routes/discovery.js";
 import { hooksRoutes } from "./routes/hooks.js";
 import { hasBody, RequestBodyTooLarge, responseLifetime, type HttpRoute } from "./routes/http.js";
@@ -77,14 +77,15 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
   const { pluginDataDir, host, shutdownTimeoutMs = 1_000, scopedTokens = [], logger = console.error } = options;
   const csrfToken = options.csrfToken ?? process.env.ANTIGRAVITY_CSRF_TOKEN;
   const token = issueGatewayToken();
-  const redact = createRedactor([csrfToken, token, ...scopedTokens.map((entry) => entry.token)]);
+  const ownTokens = [token, ...scopedTokens.map((entry) => entry.token)];
+  const redact = createRedactor([csrfToken, ...ownTokens]);
   const log = (context: string, error: unknown) => logger(`${context}: ${redact.details(error)}`);
   const probes = new AbortController();
   let db: GatewayDatabase | undefined;
   let mailbox: MailboxService | undefined;
   let lifecycle: ConversationLifecycle | undefined;
   let server: Server | undefined;
-  let published = false;
+  let removeOwnedTokens: (() => void) | undefined;
 
   const release = async () => {
     try {
@@ -95,11 +96,15 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
       if (failed) throw failed.reason;
     } finally {
       try {
-        await Promise.allSettled([mailbox?.settleDispatches(), lifecycle?.settlePendingAudits()]);
-        if (published) {
+        await Promise.allSettled([mailbox?.settleDispatches(), lifecycle?.settlePendingDeletes()]);
+        if (removeOwnedTokens) {
           await db?.withWriteLockRetry(() => {
             mailbox?.recoverInterruptedDispatches();
-            removeOwnedHandshake(pluginDataDir, token);
+            try {
+              removeOwnedHandshake(pluginDataDir, token);
+            } finally {
+              removeOwnedTokens?.();
+            }
           }, HANDSHAKE_CLEANUP_RETRY);
         }
       } finally {
@@ -240,8 +245,9 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
     if (address === null || typeof address === "string") throw new Error("Gateway TCP address unavailable");
 
     const handshake: GatewayHandshake = database.withWriteLock(() => {
-      const previousTokens = readLivePreviousTokens(pluginDataDir, options.isPidAlive);
-      redact.addSecrets(previousTokens.map((entry) => entry.token));
+      const registration = registerGatewayTokens(pluginDataDir, ownTokens, options.isPidAlive);
+      removeOwnedTokens = registration.removeOwned;
+      redact.addSecrets(registration.secrets);
       const handshake = Object.freeze({
         pid: process.pid,
         host: GATEWAY_HOST,
@@ -249,10 +255,8 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
         token,
         version: VERSION,
         startedAt: new Date().toISOString(),
-        ...(previousTokens.length > 0 && { previousTokens }),
       });
       publishHandshake(pluginDataDir, handshake);
-      published = true;
       return handshake;
     });
     waitReplies.startPolling(options.queuePollIntervalMs);

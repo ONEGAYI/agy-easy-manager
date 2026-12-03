@@ -88,9 +88,9 @@ function parseStep(row: unknown) {
   }
 }
 
-function turnInputKind({ type, row }: NonNullable<ReturnType<typeof parseStep>>): TranscriptTurn["inputKind"] | undefined {
-  if (type === "USER_INPUT" && row.source === "USER_EXPLICIT") return "user";
-  if (type === "SYSTEM_MESSAGE" && row.source === "SYSTEM") return "system";
+function turnInputKind(type: unknown, source: unknown): TranscriptTurn["inputKind"] | undefined {
+  if (type === "USER_INPUT" && source === "USER_EXPLICIT") return "user";
+  if (type === "SYSTEM_MESSAGE" && source === "SYSTEM") return "system";
 }
 
 const stringOrNull = (value: unknown) => typeof value === "string" ? value : null;
@@ -105,7 +105,7 @@ async function* parseTurns(lines: Iterable<string> | AsyncIterable<string>): Asy
     if (!step) continue;
     const { stepIndex, type, row } = step;
     const at = stringOrNull(row.created_at);
-    const inputKind = turnInputKind(step);
+    const inputKind = turnInputKind(type, row.source);
     if (inputKind) {
       if (current) yield current;
       toolNames.clear();
@@ -164,8 +164,187 @@ function logsDirectory(appDataDir: string, conversationId: string) {
   return join(appDataDir, "brain", conversationId, ".system_generated", "logs");
 }
 
+type JsonState = "root" | "done" | "objectFirst" | "key" | "colon" | "objectValue" | "objectNext"
+  | "arrayFirst" | "arrayValue" | "arrayNext";
+type NumberState = "minus" | "zero" | "integer" | "dot" | "fraction" | "e" | "sign" | "exponent";
+type TurnField = "source" | "type";
+const MAX_TURN_FIELD_CHARS = 6 * "SYSTEM_MESSAGE".length; // 每个标记字符最多可写成六字符的 \u 转义。
+
+function nextNumberState(state: NumberState, char: string): NumberState | undefined {
+  const digit = char >= "0" && char <= "9";
+  switch (state) {
+    case "minus": return char === "0" ? "zero" : digit ? "integer" : undefined;
+    case "zero":
+    case "integer":
+      if (state === "integer" && digit) return "integer";
+      if (char === ".") return "dot";
+      if (char === "e" || char === "E") return "e";
+      return;
+    case "dot": return digit ? "fraction" : undefined;
+    case "fraction": return digit ? "fraction" : char === "e" || char === "E" ? "e" : undefined;
+    case "e": return char === "+" || char === "-" ? "sign" : digit ? "exponent" : undefined;
+    case "sign":
+    case "exponent": return digit ? "exponent" : undefined;
+  }
+}
+
+const numberCanEnd = (state: NumberState) => state === "zero" || state === "integer" || state === "fraction" || state === "exponent";
+
+// 只保存嵌套状态和有界的顶层字段片段；完整校验一条记录后才把它作为起轮证据。
+class OversizedTurnProbe {
+  readonly #decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  readonly #states: JsonState[] = ["root"];
+  readonly #fields: Partial<Record<TurnField, string>> = {};
+  #field?: TurnField;
+  #capture?: "key" | TurnField;
+  #captured = "";
+  #inString = false;
+  #escaped = false;
+  #hexRemaining = 0;
+  #number?: NumberState;
+  #literal = "";
+  #invalid = false;
+
+  write(bytes: Buffer): void {
+    if (this.#invalid) return;
+    let text: string;
+    try {
+      text = this.#decoder.decode(bytes, { stream: true });
+    } catch {
+      this.#invalid = true;
+      return;
+    }
+    for (let i = 0; i < text.length; i++) {
+      if (!this.#read(text[i])) {
+        this.#invalid = true;
+        return;
+      }
+    }
+  }
+
+  finish(): boolean | undefined {
+    if (this.#invalid || this.#inString || this.#literal || this.#states.length !== 1 || this.#states[0] !== "done"
+      || (this.#number && !numberCanEnd(this.#number))) return;
+    try { this.#decoder.decode(); } catch { return; }
+    return turnInputKind(this.#fields.type, this.#fields.source) !== undefined;
+  }
+
+  #read(char: string): boolean {
+    if (this.#inString) return this.#readString(char);
+    if (this.#literal) {
+      if (char !== this.#literal[0]) return false;
+      this.#literal = this.#literal.slice(1);
+      return true;
+    }
+    if (this.#number) {
+      const next = nextNumberState(this.#number, char);
+      if (next) {
+        this.#number = next;
+        return true;
+      }
+      if (!numberCanEnd(this.#number)) return false;
+      this.#number = undefined;
+    }
+    if (char === " " || char === "\t" || char === "\r") return true;
+    const depth = this.#states.length - 1;
+    switch (this.#states[depth]) {
+      case "root":
+        this.#states[depth] = "done";
+        return this.#startValue(char);
+      case "objectFirst":
+        if (char === "}") { this.#states.pop(); return true; }
+        // fall through
+      case "key":
+        if (char !== '"') return false;
+        this.#states[depth] = "colon";
+        if (depth === 1) this.#field = undefined;
+        return this.#startString(depth === 1 ? "key" : undefined);
+      case "colon":
+        if (char !== ":") return false;
+        this.#states[depth] = "objectValue";
+        return true;
+      case "objectValue":
+        this.#states[depth] = "objectNext";
+        return this.#startValue(char, depth === 1 ? this.#field : undefined);
+      case "objectNext":
+        if (char === "}") { this.#states.pop(); return true; }
+        if (char !== ",") return false;
+        this.#states[depth] = "key";
+        return true;
+      case "arrayFirst":
+        if (char === "]") { this.#states.pop(); return true; }
+        // fall through
+      case "arrayValue":
+        this.#states[depth] = "arrayNext";
+        return this.#startValue(char);
+      case "arrayNext":
+        if (char === "]") { this.#states.pop(); return true; }
+        if (char !== ",") return false;
+        this.#states[depth] = "arrayValue";
+        return true;
+      case "done": return false;
+    }
+  }
+
+  #startValue(char: string, field?: TurnField): boolean {
+    if (field) this.#fields[field] = undefined;
+    switch (char) {
+      case '"': return this.#startString(field);
+      case "{": this.#states.push("objectFirst"); return true;
+      case "[": this.#states.push("arrayFirst"); return true;
+      case "t": this.#literal = "rue"; return true;
+      case "f": this.#literal = "alse"; return true;
+      case "n": this.#literal = "ull"; return true;
+      case "-": this.#number = "minus"; return true;
+      case "0": this.#number = "zero"; return true;
+      default:
+        if (char < "1" || char > "9") return false;
+        this.#number = "integer";
+        return true;
+    }
+  }
+
+  #startString(capture?: "key" | TurnField): true {
+    this.#inString = true;
+    this.#capture = capture;
+    this.#captured = "";
+    return true;
+  }
+
+  #readString(char: string): boolean {
+    if (this.#hexRemaining) {
+      if (!/^[0-9a-f]$/i.test(char)) return false;
+      this.#hexRemaining--;
+    } else if (this.#escaped) {
+      this.#escaped = false;
+      if (char === "u") this.#hexRemaining = 4;
+      else if (!'"\\/bfnrt'.includes(char)) return false;
+    } else if (char === '"') {
+      this.#inString = false;
+      if (this.#capture) {
+        const value = JSON.parse('"' + this.#captured + '"') as string;
+        if (this.#capture === "key") this.#field = value === "source" || value === "type" ? value : undefined;
+        else this.#fields[this.#capture] = value;
+      }
+      return true;
+    } else {
+      if (char.charCodeAt(0) < 0x20) return false;
+      this.#escaped = char === "\\";
+    }
+    if (this.#capture) {
+      if (this.#captured.length === MAX_TURN_FIELD_CHARS) this.#capture = undefined;
+      else this.#captured += char;
+    }
+    return true;
+  }
+}
+
+type TranscriptFile = typeof COMPACT | typeof FULL;
+function readLines(dir: string, file: TranscriptFile, signal?: AbortSignal): AsyncGenerator<string>;
+function readLines(dir: string, file: TranscriptFile, signal: AbortSignal | undefined, mode: "probe"):
+  AsyncGenerator<string | boolean | undefined>;
 async function* readLines(
-  dir: string, file: typeof COMPACT | typeof FULL, signal?: AbortSignal, mode: "view" | "probe" = "view",
+  dir: string, file: TranscriptFile, signal?: AbortSignal, mode: "view" | "probe" = "view",
 ) {
   const path = join(dir, file);
   const fileLimit = () => new DomainError("TRANSCRIPT_LIMIT_EXCEEDED", `转录文件 ${file} 超过 64 MiB 上限`);
@@ -182,6 +361,7 @@ async function* readLines(
     let totalBytes = 0;
     let parts: Buffer[] = [];
     let lineBytes = 0;
+    let oversized: OversizedTurnProbe | undefined;
     try {
       for await (const chunk of stream as AsyncIterable<Buffer>) {
         signal?.throwIfAborted();
@@ -192,25 +372,32 @@ async function* readLines(
           signal?.throwIfAborted();
           const newline = chunk.indexOf(0x0a, start);
           const end = newline === -1 ? chunk.length : newline;
-          if (lineBytes <= MAX_TRANSCRIPT_LINE_BYTES) {
-            lineBytes += end - start;
-            if (lineBytes > MAX_TRANSCRIPT_LINE_BYTES) {
-              if (mode === "view") throw lineLimit();
-              parts = []; // 起轮探测丢弃超长行，直到下一条记录开始。
-            } else if (start < end) parts.push(chunk.subarray(start, end));
+          const part = chunk.subarray(start, end);
+          lineBytes += part.length;
+          if (!oversized && lineBytes > MAX_TRANSCRIPT_LINE_BYTES) {
+            if (mode === "view") throw lineLimit();
+            oversized = new OversizedTurnProbe();
+            for (const buffered of parts) oversized.write(buffered);
+            parts = [];
           }
+          if (oversized) oversized.write(part);
+          else if (part.length) parts.push(part);
           if (newline === -1) break;
-          if (lineBytes <= MAX_TRANSCRIPT_LINE_BYTES) {
+          if (oversized) {
+            yield oversized.finish();
+          } else {
             const line = parts.length === 1 ? parts[0] : Buffer.concat(parts, lineBytes);
             yield line.toString("utf8", 0, line.at(-1) === 0x0d ? line.length - 1 : line.length);
           }
           parts = [];
           lineBytes = 0;
+          oversized = undefined;
           start = end + 1;
         }
       }
       signal?.throwIfAborted();
-      if (lineBytes && lineBytes <= MAX_TRANSCRIPT_LINE_BYTES) {
+      if (oversized) yield oversized.finish();
+      else if (lineBytes) {
         yield Buffer.concat(parts, lineBytes).toString("utf8");
       }
     } finally {
@@ -249,11 +436,18 @@ export async function hasInitializedTurnPrefix(
   appDataDir: string, conversationId: string, { signal }: { signal?: AbortSignal } = {},
 ): Promise<boolean> {
   const dir = logsDirectory(appDataDir, conversationId);
+  let indeterminate = false;
   try {
     for (const file of [COMPACT, FULL] as const) {
       for await (const line of readLines(dir, file, signal, "probe")) {
-        const step = parseStep(parseJsonLine(line));
-        if (step && turnInputKind(step)) return true;
+        if (typeof line === "string") {
+          const step = parseStep(parseJsonLine(line));
+          if (step && turnInputKind(step.type, step.row.source)) return true;
+        } else if (line === true) {
+          return true;
+        } else if (line === undefined) {
+          indeterminate = true;
+        }
       }
     }
   } catch (error) {
@@ -264,6 +458,7 @@ export async function hasInitializedTurnPrefix(
     throw error;
   }
   signal?.throwIfAborted();
+  if (indeterminate) throw new DomainError("GATEWAY_UNAVAILABLE", "转录包含无法判定的超长记录，请重试");
   return false;
 }
 

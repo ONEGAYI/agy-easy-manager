@@ -81,7 +81,9 @@ const SCHEMA = `
     WHERE status NOT IN ('cancelled', 'replaced');
   CREATE TABLE IF NOT EXISTS target_barriers (
     conversation_id TEXT PRIMARY KEY NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
     execution_num INTEGER,
+    last_cleared_execution_num INTEGER,
     blocked_at TEXT NOT NULL,
     seen_running INTEGER NOT NULL DEFAULT 0
   );
@@ -116,6 +118,11 @@ export class GatewayDatabase {
         const columns = new Set(this.#db.prepare("PRAGMA table_info(envelopes)").all().map(({ name }) => name));
         for (const [name, type] of [["dispatch_owner", "TEXT"], ["dispatched_through_hop", "INTEGER"], ["replaced_by", "TEXT"]]) {
           if (!columns.has(name)) this.#db.exec(`ALTER TABLE envelopes ADD COLUMN ${name} ${type}`);
+        }
+        const barrierColumns = new Set(this.#db.prepare("PRAGMA table_info(target_barriers)").all().map(({ name }) => name));
+        if (!barrierColumns.has("active")) this.#db.exec("ALTER TABLE target_barriers ADD COLUMN active INTEGER NOT NULL DEFAULT 1");
+        if (!barrierColumns.has("last_cleared_execution_num")) {
+          this.#db.exec("ALTER TABLE target_barriers ADD COLUMN last_cleared_execution_num INTEGER");
         }
         this.#db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS envelopes_claimed_target_idx
           ON envelopes(to_conversation_id) WHERE status = 'dispatching'`);
@@ -297,15 +304,17 @@ export class GatewayDatabase {
     return this.#write(() => this.#db.prepare(`
       INSERT INTO target_barriers (conversation_id, execution_num, blocked_at) VALUES (?, ?, ?)
       ON CONFLICT (conversation_id) DO UPDATE
-        SET execution_num = excluded.execution_num, blocked_at = excluded.blocked_at, seen_running = 0
-      WHERE excluded.blocked_at >= target_barriers.blocked_at
-        AND (target_barriers.execution_num IS NULL OR excluded.execution_num >= target_barriers.execution_num)
+        SET active = 1, execution_num = excluded.execution_num, blocked_at = excluded.blocked_at, seen_running = 0
+      WHERE (excluded.execution_num IS NULL OR target_barriers.last_cleared_execution_num IS NULL
+             OR excluded.execution_num > target_barriers.last_cleared_execution_num)
+        AND (target_barriers.active = 0 OR target_barriers.execution_num IS NULL
+             OR excluded.execution_num >= target_barriers.execution_num)
     `).run(conversationId, executionNum ?? null, blockedAt).changes > 0);
   }
 
   getTargetBarrier(conversationId: string): TargetBarrier | undefined {
     const row = this.#db.prepare(`
-      SELECT execution_num, blocked_at, seen_running FROM target_barriers WHERE conversation_id = ?
+      SELECT execution_num, blocked_at, seen_running FROM target_barriers WHERE conversation_id = ? AND active = 1
     `).get(conversationId);
     return row && {
       executionNum: row.execution_num === null ? null : Number(row.execution_num),
@@ -317,22 +326,41 @@ export class GatewayDatabase {
     if (!observed) return;
     this.#write(() => this.#db.prepare(`
       UPDATE target_barriers SET seen_running = 1
-      WHERE conversation_id = ? AND execution_num IS ? AND blocked_at = ?
+      WHERE conversation_id = ? AND active = 1 AND execution_num IS ? AND blocked_at = ?
     `).run(conversationId, observed.executionNum, observed.blockedAt));
   }
 
   clearTargetBarrierOnStop(conversationId: string, { executionNum, observedAt }: { executionNum?: number; observedAt: string }): void {
-    this.#write(() => this.#db.prepare(`
-      DELETE FROM target_barriers WHERE conversation_id = ?
-        AND CASE WHEN execution_num IS NOT NULL AND ? IS NOT NULL THEN execution_num <= ? ELSE blocked_at <= ? END
-    `).run(conversationId, executionNum ?? null, executionNum ?? null, observedAt));
+    this.#write(() => {
+      if (executionNum === undefined) {
+        this.#db.prepare(`
+          UPDATE target_barriers SET active = 0, seen_running = 0
+          WHERE conversation_id = ? AND active = 1 AND execution_num IS NULL AND blocked_at <= ?
+        `).run(conversationId, observedAt);
+        return;
+      }
+      // 即使尚未收到非空闲 Stop，也要记录已完成代次，拒绝随后到达的旧事件。
+      this.#db.prepare(`
+        INSERT INTO target_barriers (conversation_id, active, last_cleared_execution_num, blocked_at) VALUES (?, 0, ?, ?)
+        ON CONFLICT (conversation_id) DO UPDATE
+          SET active = 0, seen_running = 0, last_cleared_execution_num = max(
+            coalesce(target_barriers.last_cleared_execution_num, excluded.last_cleared_execution_num),
+            excluded.last_cleared_execution_num
+          )
+        WHERE target_barriers.active = 0 OR CASE WHEN target_barriers.execution_num IS NULL
+          THEN target_barriers.blocked_at <= excluded.blocked_at
+          ELSE target_barriers.execution_num <= excluded.last_cleared_execution_num END
+      `).run(conversationId, executionNum, observedAt);
+    });
   }
 
   clearTargetBarrierAfterObservedRun(conversationId: string, observed = this.getTargetBarrier(conversationId)): void {
     if (!observed) return;
     this.#write(() => this.#db.prepare(`
-      DELETE FROM target_barriers
-      WHERE conversation_id = ? AND execution_num IS ? AND blocked_at = ? AND seen_running = 1
+      UPDATE target_barriers SET active = 0, seen_running = 0, last_cleared_execution_num = max(
+        coalesce(last_cleared_execution_num, execution_num), coalesce(execution_num, last_cleared_execution_num)
+      )
+      WHERE conversation_id = ? AND active = 1 AND execution_num IS ? AND blocked_at = ? AND seen_running = 1
     `).run(conversationId, observed.executionNum, observed.blockedAt));
   }
 
@@ -396,7 +424,7 @@ export class GatewayDatabase {
         ) AND (? IS NULL OR message_id = ?) AND NOT EXISTS (
           SELECT 1 FROM envelopes WHERE to_conversation_id = ? AND status = 'dispatching'
         ) AND NOT EXISTS (
-          SELECT 1 FROM target_barriers WHERE conversation_id = ?
+           SELECT 1 FROM target_barriers WHERE conversation_id = ? AND active = 1
         )
         RETURNING ${ENVELOPE_FIELDS}
       `).get(ownerId, claimedAt, conversationId, expectedMessageId ?? null, expectedMessageId ?? null, conversationId, conversationId);

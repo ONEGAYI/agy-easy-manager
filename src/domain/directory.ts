@@ -13,14 +13,12 @@ import { normalizeWorkspacePaths, readWorkspacePaths, workspaceBasename } from "
 const LS_PAGE_SIZE = 100;
 const LS_MAX_PAGES = 20;
 const WORKSPACE_BATCH_SIZE = 8;
-const GUI_LABEL = new RegExp(
-  '^(?:@\\[conversation(?::[^\\]\\r\\n]+)?\\][ \\t]*)?Conversation ID[ \\t]*:[ \\t]*(?:('
-  + UUID_SOURCE + ')|<(' + UUID_SOURCE + ')>|"(' + UUID_SOURCE + ')")[ \\t]*(?:,[ \\t]*Title:[^\\r\\n]*)?$', "i",
-);
-const GUI_MENTION = new RegExp("^@\\[conversation\\][ \\t]+(?:[^\\r\\n]*[ \\t]+)?\\((" + UUID_SOURCE + ")\\)$", "i");
-const EXPLICIT_ID_SELECTOR = /^@\[conversation|Conversation ID[ \t]*:/i;
-const CONVERSATION_IDS = new RegExp(UUID_SOURCE, "gi");
-const PURE_ID_LIST = new RegExp(`^(?:${UUID_SOURCE}){2,}$`, "i");
+const GUI_MENTION_PREFIX = /^@\[conversation(?::(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|(?!")[^\]\r\n]+))?\][ \t]*/i;
+const GUI_LABEL_START = /^Conversation ID[ \t]*:/i;
+const GUI_LABEL_SLOT = new RegExp(GUI_LABEL_START.source + '[ \\t]*(?:('
+  + UUID_SOURCE + ')|<(' + UUID_SOURCE + ')>|"(' + UUID_SOURCE + ')")(?=[ \\t,]|$)', "i");
+const GUI_LABEL = new RegExp(GUI_LABEL_SLOT.source + "[ \\t]*(?:,[ \\t]*Title:[^\\r\\n]*)?$", "i");
+const GUI_MENTION_SLOT = new RegExp("\\((" + UUID_SOURCE + ")\\)$", "i");
 const hostPage = z.object({
   conversations: z.array(hostConversation).max(LS_PAGE_SIZE).default([]),
   nextPageToken: z.string().optional(),
@@ -35,20 +33,32 @@ function projectOf(conversation: HostConversation): string {
 
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 
-function hasMultipleSelectedIds(input: string): boolean {
-  if (!EXPLICIT_ID_SELECTOR.test(input)) return PURE_ID_LIST.test(input.replace(/[\s,;()[\]]/g, ""));
-  const ids = input.matchAll(CONVERSATION_IDS);
-  return !ids.next().done && !ids.next().done;
+function explicitReferenceId(input: string): string | undefined {
+  const multipleIds = () => new DomainError("INVALID_ARGUMENT", "请传入一个明确的 Conversation ID");
+  const mention = GUI_MENTION_PREFIX.exec(input);
+  // 已剥去引用标题；只检查结构行首或末尾的 ID 槽位。
+  const selector = mention ? input.slice(mention[0].length) : input;
+  if (GUI_LABEL_START.test(selector)) {
+    const label = GUI_LABEL.exec(selector);
+    if (label) return label[1] ?? label[2] ?? label[3];
+    if (selector.split(/\r\n?|\n/).filter((line) => GUI_LABEL_SLOT.test(line.trimStart())).length > 1) throw multipleIds();
+    return;
+  }
+  const ids = selector.split(/[\s,;()[\]]+/).filter(Boolean);
+  if (ids.length > 1 && ids.every((id) => UUID.test(id))) throw multipleIds();
+  if (mention) {
+    const slot = GUI_MENTION_SLOT.exec(selector);
+    if (slot) {
+      if (GUI_MENTION_SLOT.test(selector.slice(0, slot.index).trimEnd())) throw multipleIds();
+      return slot[1];
+    }
+  }
 }
 
 function lookupKey(identifier: string) {
   const trimmed = identifier.trim();
-  if (hasMultipleSelectedIds(trimmed)) {
-    throw new DomainError("INVALID_ARGUMENT", "请传入一个明确的 Conversation ID");
-  }
   const value = trimmed.toLowerCase();
-  const label = GUI_LABEL.exec(trimmed);
-  const referenceId = (label?.[1] ?? label?.[2] ?? label?.[3] ?? GUI_MENTION.exec(trimmed)?.[1])?.toLowerCase();
+  const referenceId = explicitReferenceId(trimmed)?.toLowerCase();
   return { value, referenceId, id: referenceId ?? (UUID.test(value) ? value : undefined) };
 }
 

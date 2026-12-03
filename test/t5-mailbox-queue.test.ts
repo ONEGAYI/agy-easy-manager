@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { truncateSync, unlinkSync } from "node:fs";
+import fs, { truncateSync, unlinkSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
@@ -464,7 +465,10 @@ test("起轮探测越过 150 行或超长单行，发信和出队都只在真实
   const { fixture, gateway, call, setRunState } = await setup(t, { queuePollIntervalMs: 60_000 });
   const checkpoints = Array.from({ length: 150 }, (_, step_index) =>
     JSON.stringify({ step_index, type: step_index % 2 ? "GENERIC" : "CHECKPOINT" })).join("\n");
-  const oversized = JSON.stringify({ step_index: 0, type: "CHECKPOINT", content: "x".repeat(2 * 1024 * 1024) });
+  const oversized = JSON.stringify({
+    step_index: 0, type: "CHECKPOINT", content: "x".repeat(2 * 1024 * 1024),
+    nested: { type: "USER_INPUT", source: "USER_EXPLICIT" }, note: '"type":"SYSTEM_MESSAGE","source":"SYSTEM"',
+  });
   for (const [to, transcript] of [
     [LOCAL, checkpoints + '\n{"step_index":150,"type":"USER_INPUT","source":"USER_EXPLICIT"}'],
     [CROSS, oversized + '\r\n{"step_index":1,"type":"SYSTEM_MESSAGE","source":"SYSTEM"}\r\n'],
@@ -496,6 +500,86 @@ test("起轮探测越过 150 行或超长单行，发信和出队都只在真实
   assert.equal(starting.deliveryStatus, "queued");
   assert.equal(starting.targetRunState, "RUN_STATE_RUNNING");
 });
+
+test("R4-I3 唯一起轮超过 2 MiB，字段在大正文前后都可发信和出队", async (t) => {
+  const { fixture, gateway, call, setRunState } = await setup(t, { queuePollIntervalMs: 60_000 });
+  const content = '\t"\\世界'.repeat(250_000);
+  for (const [to, transcript] of [
+    [LOCAL, JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content }) + "\r\n"],
+    [CROSS, '{"step_index":0,"content":' + JSON.stringify(content)
+      + ',"other":[1.5e-9,true,null,{"type":"CHECKPOINT"}],"sourc\\u0065":"SYSTEM","type":"SYSTEM_MESSAGE"}'],
+  ]) {
+    fixture.writeTranscript(to, transcript);
+    await call("read_conversation_messages", { conversation: to }, "TRANSCRIPT_LIMIT_EXCEEDED");
+    const immediate = await call("send_message", { to, content: "用超长起轮立即派发" });
+    assert.equal(immediate.deliveryStatus, "dispatched");
+    setRunState(to, "RUN_STATE_RUNNING");
+    const queued = await call("send_message", { to, content: "用超长起轮确认出队" });
+    assert.equal(queued.deliveryStatus, "queued");
+    setRunState(to, "RUN_STATE_IDLE");
+    await gateway.mailbox.drainTarget(to);
+    assert.deepEqual(fixture.deliveries.filter(({ recipientId }) => recipientId === to)
+      .map(({ content }) => parseEnvelopeHeader(content)?.messageId), [immediate.messageId, queued.messageId]);
+  }
+});
+
+test("R4-I3 损坏的超长起轮明确报不可判定，不认领队首；找到有效后续行后恢复", async (t) => {
+  const { fixture, gateway, call, setRunState } = await setup(t, { queuePollIntervalMs: 60_000 });
+  const damaged = '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"' + "x".repeat(2 * 1024 * 1024);
+  fixture.writeTranscript(LOCAL, damaged);
+  const error = await call("send_message", { to: LOCAL, content: "不允许误报零轮或直接发出" }, "GATEWAY_UNAVAILABLE");
+  assert.match(String(error.error), /无法判定.*超长/);
+  setRunState(LOCAL, "RUN_STATE_RUNNING");
+  const queued = await call("send_message", { to: LOCAL, content: "等待可判定的转录" });
+  setRunState(LOCAL, "RUN_STATE_IDLE");
+  await assert.rejects(gateway.mailbox.drainTarget(LOCAL), { code: "GATEWAY_UNAVAILABLE", message: /无法判定.*超长/ });
+  assert.deepEqual(messageIds(await call("manage_queue", { mode: "queue" })), [queued.messageId]);
+  assert.equal(fixture.deliveries.length, 0);
+
+  fixture.writeTranscript(LOCAL, damaged + '\n{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT"}\n');
+  await gateway.mailbox.drainTarget(LOCAL);
+  assert.equal(parseEnvelopeHeader(fixture.deliveries[0].content)?.messageId, queued.messageId);
+});
+
+for (const busyBy of ["RUN_STATE_RUNNING", "undelivered"]) {
+  test("R4-I4 起轮扫描中出现 " + busyBy + " 时不认领队首，恢复空闲后仅派发一次", async (t) => {
+    const { fixture, gateway, call, setRunState } = await setup(t, { queuePollIntervalMs: 60_000 });
+    setRunState(LOCAL, "RUN_STATE_RUNNING");
+    const queued = await call("send_message", { to: LOCAL, content: "扫描竞争期间保留队首" });
+    const transcript = fixture.writeTranscript(LOCAL);
+    setRunState(LOCAL, "RUN_STATE_IDLE");
+    let pendingFile: string | undefined;
+    let scanned = false;
+    const open = fs.createReadStream;
+    const mock = t.mock.method(fs, "createReadStream", (...args: Parameters<typeof open>) => {
+      const stream = open(...args);
+      if (args[0] === transcript) {
+        stream.once("data", () => {
+          scanned = true;
+          if (busyBy === "RUN_STATE_RUNNING") setRunState(LOCAL, "RUN_STATE_RUNNING");
+          else pendingFile = fixture.writeUndelivered(LOCAL);
+        });
+      }
+      return stream;
+    });
+    syncBuiltinESMExports();
+    try {
+      await gateway.mailbox.drainTarget(LOCAL);
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.ok(scanned, "必须在起轮扫描期间改变宿主状态");
+    assert.equal(fixture.deliveries.length, 0);
+    const { envelopes } = await call("manage_queue", { mode: "thread_detail", threadId: queued.threadId });
+    assert.deepEqual((envelopes as Payload[]).map(({ messageId, status }) => [messageId, status]), [[queued.messageId, "queued"]]);
+
+    setRunState(LOCAL, "RUN_STATE_IDLE");
+    if (pendingFile) unlinkSync(pendingFile);
+    await gateway.mailbox.drainTarget(LOCAL);
+    assert.deepEqual(fixture.deliveries.map(({ content }) => parseEnvelopeHeader(content)?.messageId), [queued.messageId]);
+  });
+}
 
 test("关闭时在途派发停止等待，未确认的信封不自动重派", async (t) => {
   const { fixture, gateway, call, setRunState } = await setup(t, { queuePollIntervalMs: 60_000, shutdownTimeoutMs: 150 });

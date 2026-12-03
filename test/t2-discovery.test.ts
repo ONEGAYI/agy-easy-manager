@@ -322,9 +322,9 @@ test("普通标题内的 Conversation ID 不改写寻址；短前缀与精确标
   assert.deepEqual(ids(await call("list_conversations", { query: PRIMARY })), [PRIMARY]);
 });
 
-test("自然包含两个 UUID 的标题和摘要可以寻址、子串检索和更新", async (t) => {
+test("R4-I2 包含 Conversation ID 和多个 UUID 的普通标题仍按标题寻址和检索", async (t) => {
   const { fixture, call } = await setup(t);
-  const title = `对比 ${FIRST} 与 ${SECOND} 的日志`;
+  const title = `排查 Conversation ID: ${FIRST} 与 ${SECOND} 的日志`;
   const summary = `收到 ${FIRST} 和 ${SECOND} 的输出`;
   fixture.conversations = [{ id: PRIMARY, annotations: { title }, state: { summary } }];
   const directory = new Directory(fixture.host, { listProjectAliases: () => [] });
@@ -337,14 +337,15 @@ test("自然包含两个 UUID 的标题和摘要可以寻址、子串检索和�
   assert.equal(updated.pinned, true);
 });
 
-test("多重显式 GUI ID（含重复）和纯 ID 列表在解析、检索和改标注前拒绝", async (t) => {
+test("R4-I2 原生引用只识别结构槽位：拒绝多槽位，不统计标题内的 UUID", async (t) => {
   const { fixture, call } = await setup(t);
   seed(fixture);
   const directory = new Directory(fixture.host, { listProjectAliases: () => [] });
   for (const reference of [
     `@[conversation] (${FIRST}) (${SECOND})`,
     `@[conversation] (${FIRST}) (${FIRST.toUpperCase()})`,
-    `Conversation ID: <${FIRST}>, Title: 另一个 Conversation ID: ${SECOND}`,
+    `@[conversation:"共同标题"] (${FIRST}) (${SECOND})`,
+    `Conversation ID: ${FIRST}\nConversation ID: ${SECOND}`,
     `(${FIRST}) (${SECOND})`,
     `${FIRST}, ${SECOND}`,
     `[${FIRST};\n${SECOND}]`,
@@ -354,7 +355,13 @@ test("多重显式 GUI ID（含重复）和纯 ID 列表在解析、检索和改
     await call("update_conversation", { conversation: reference, pinned: true }, "INVALID_ARGUMENT");
   }
   assert.equal(fixture.conversationCalls.length, 0);
-  for (const reference of [`@[conversation] 共同标题 (${FIRST})`, `Conversation ID: <${FIRST}>, Title: 共同标题`]) {
+  for (const reference of [
+    `@[conversation] 共同标题 (${FIRST})`,
+    `@[conversation:"对比 ${PRIMARY} 和 ${SECOND}"] (${FIRST})`,
+    `@[conversation:${JSON.stringify(`有 ] 和 "(${SECOND})" 的标题`)}] (${FIRST})`,
+    `Conversation ID: ${FIRST}, Title: 对比 ${PRIMARY} 和 ${SECOND}`,
+    `Conversation ID: <${FIRST}>, Title: 另一个 Conversation ID: ${SECOND}`,
+  ]) {
     assert.equal((await directory.resolveConversation(reference)).id, FIRST);
     assert.deepEqual(ids(await call("list_conversations", { query: reference })), [FIRST]);
     assert.equal((await call("update_conversation", { conversation: reference, pinned: true })).id, FIRST);

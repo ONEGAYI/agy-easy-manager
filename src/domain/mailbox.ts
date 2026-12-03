@@ -133,6 +133,16 @@ export class MailboxService {
     return runState === IDLE && !this.database.getTargetBarrier(id);
   }
 
+  async #canDrainTarget(id: string, signal: AbortSignal): Promise<boolean> {
+    const target = await this.checkTargetAvailability(id, signal);
+    signal.throwIfAborted();
+    if (!target) {
+      for (const envelope of this.database.failQueuedEnvelopesForTarget(id, this.#nowIso())) this.#emit({ type: "failed", envelope });
+      return false;
+    }
+    return target.idle && !await hasUndelivered(this.host, id);
+  }
+
   onEnvelopeEvent(listener: EnvelopeListener): () => void {
     this.#listeners.add(listener);
     return () => { this.#listeners.delete(listener); };
@@ -208,14 +218,9 @@ export class MailboxService {
     const lock: DispatchLock = {};
     this.#locks.set(id, lock);
     try {
-      const target = await this.checkTargetAvailability(id, signal);
-      signal.throwIfAborted();
-      if (!target) {
-        for (const envelope of this.database.failQueuedEnvelopesForTarget(id, this.#nowIso())) this.#emit({ type: "failed", envelope });
-        return;
-      }
-      if (!target.idle || await hasUndelivered(this.host, id)
-        || !await hasInitializedTurnPrefix(this.host.appDataDir, id, { signal })) return;
+      if (!await this.#canDrainTarget(id, signal) || !await hasInitializedTurnPrefix(this.host.appDataDir, id, { signal })) return;
+      // 起轮扫描可能耗时；扫描前的空闲和无积压只用于跳过不必要的读取。
+      if (!await this.#canDrainTarget(id, signal)) return;
       signal.throwIfAborted();
       // 认领事务复核队首与屏障，不沿用已失效的空闲信号。
       const next = this.database.claimNextQueuedEnvelope(id, this.#ownerId, this.#nowIso(), head.messageId, this.#isOwnerAlive);

@@ -10,7 +10,7 @@ export function lifecycleRoutes(lifecycle: ConversationLifecycle): HttpRoute[] {
       return lifecycle.updateConversation(await readJsonBody(context));
     } },
     { path: "/v1/conversations/delete", method: "POST", scope: "admin", async run(context) {
-      return lifecycle.deleteConversation(await readJsonBody(context));
+      return lifecycle.deleteConversation(await readJsonBody(context), context.signal);
     } },
   ];
 }

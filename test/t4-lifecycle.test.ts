@@ -518,6 +518,60 @@ test("停机等待已开始的删除终态审计落盘，绝不重放宿主删�
   }
 });
 
+test("R4-I1 客户端断开且宿主删除挂起时，停机关库前保存全部结果", { timeout: 6_000 }, async (t) => {
+  const { fixture, gateway, call } = await setup(t, { shutdownTimeoutMs: 5 });
+  seedTargets(fixture);
+  const conversations = [FIRST, SECOND, THIRD];
+  const { confirmToken } = await call("delete_conversation", { conversations });
+  const entered = Promise.withResolvers<void>();
+  const hanging = Promise.withResolvers<void>();
+  const submitted: string[] = [];
+  const original = fixture.host.callConversationService;
+  fixture.host.callConversationService = async <TReq, TRes>(method: string, body: TReq, signal?: AbortSignal) => {
+    if (method === "DeleteConversation") {
+      const id = (body as { conversationId: string }).conversationId;
+      submitted.push(id);
+      if (id === SECOND) {
+        entered.resolve();
+        await hanging.promise; // 模拟宿主既未确认结果，也不理会取消。
+        return {} as TRes;
+      }
+    }
+    return original<TReq, TRes>(method, body, signal);
+  };
+
+  const body = JSON.stringify({ conversations, confirmToken });
+  const req = request({
+    hostname: gateway.handshake.host, port: gateway.handshake.port, method: "POST", path: DELETE_PATH, agent: false,
+    headers: { Authorization: "Bearer " + gateway.handshake.token, "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
+  });
+  req.on("error", () => {});
+  const disconnected = new Promise<void>((resolve) => req.once("close", resolve));
+  const auditRows = () => readSqlite(fixture.pluginDataDir, (db) =>
+    db.prepare("SELECT detail_json FROM audit_logs ORDER BY id").all().map(({ detail_json }) => JSON.parse(String(detail_json))));
+  req.end(body);
+  try {
+    await entered.promise;
+    assert.deepEqual(auditRows(), [{ phase: "intent", status: "in_progress" }]);
+    assert.ok(readSqlite(fixture.pluginDataDir, (db) => db.prepare("SELECT consumed_at FROM dry_run_tokens").get()?.consumed_at));
+    req.destroy();
+    await disconnected;
+    await gateway.close();
+    const failed = [SECOND, THIRD].map((id) => ({ id, error: "删除 Conversation 失败" }));
+    assert.deepEqual(auditRows(), [
+      { phase: "intent", status: "in_progress" },
+      { phase: "result", intentAuditId: 1, deletedIds: [FIRST], failed, outcomes: [
+        { id: FIRST, status: "deleted" },
+        ...failed.map((entry) => ({ ...entry, status: "unknown" })),
+      ] },
+    ]);
+    assert.deepEqual(submitted, [FIRST, SECOND], "不重放已发出的删除，也不发出取消后的目标");
+  } finally {
+    req.destroy();
+    hanging.resolve();
+  }
+});
+
 test("T4 MCP 三工具 description 与参数短注逐字匹配文案契约", async (t) => {
   const { client } = await setup(t);
   const { tools } = await client.listTools();

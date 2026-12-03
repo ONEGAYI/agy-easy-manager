@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import fs, { writeFileSync } from "node:fs";
+import fs, { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
@@ -255,23 +255,26 @@ test("三代 Gateway 并存时，最新服务在 L1、L2 分页、回执和状�
   const { threadId } = await s.send("连续交接后的回执");
   const { pluginDataDir, host } = s.fixture;
   const deadPid = process.pid + 1;
+  const legacyPid = process.pid + 2;
+  const legacyToken = "live-legacy-gateway-for-handoff-test";
+  let legacyAlive = true;
   const handoff = {
     ...s.gateway.handshake,
-    previousTokens: [{ pid: deadPid, token: "dead-gateway-for-handoff-test" }, s.gateway.handshake].map(({ pid, token }) => ({ pid, token })),
+    previousTokens: [{ pid: deadPid, token: "dead-gateway-for-handoff-test" }, { pid: legacyPid, token: legacyToken }],
   };
   publishHandshake(pluginDataDir, handoff);
   const options = {
     pluginDataDir, host, csrfToken: FAKE_CSRF_TOKEN, queuePollIntervalMs: 60_000,
-    isPidAlive: (pid: number) => pid === process.pid,
+    isPidAlive: (pid: number) => pid === process.pid || (pid === legacyPid && legacyAlive),
   };
   const middle = await startGateway(options);
   let last: Awaited<ReturnType<typeof startGateway>> | undefined;
   try {
     const logs: string[] = [];
     const current = last = await startGateway({ ...options, logger: (line) => logs.push(line) });
-    const tokens = [s.gateway, middle, current].map(({ handshake }) => handshake.token);
+    const tokens = [...[s.gateway, middle, current].map(({ handshake }) => handshake.token), legacyToken];
     const secretText = tokens.join(" / ");
-    const masked = "[REDACTED] / [REDACTED] / [REDACTED]";
+    const masked = tokens.map(() => "[REDACTED]").join(" / ");
     s.transcript(system(s.deliveredToB()[0].content), planner(secretText));
     s.setState(B, IDLE);
     for (const older of [s.gateway, middle]) {
@@ -294,7 +297,7 @@ test("三代 Gateway 并存时，最新服务在 L1、L2 分页、回执和状�
       return await response.json() as Payload;
     }
     const outline = await callCurrent("/v1/messages/read", { conversation: B });
-    assert.ok((outline.turns as Payload[])[0].finalReplyPreview === masked, "L1 必须遮蔽全部三代 Bearer");
+    assert.ok((outline.turns as Payload[])[0].finalReplyPreview === masked, "L1 必须遮蔽三代及迁移的 Bearer");
     let content = "", offset = 0;
     for (;;) {
       const page = await callCurrent("/v1/messages/read", { conversation: B, mode: "step", stepIndex: 1, offset, limit: 17 });
@@ -313,17 +316,81 @@ test("三代 Gateway 并存时，最新服务在 L1、L2 分页、回执和状�
     assert.ok(logs.some((line) => line.includes("宿主状态异常：" + masked)));
     assert.ok(tokens.every((token) => !logs.join("\n").includes(token) && !JSON.stringify(status).includes(token)));
 
+    legacyAlive = false;
     await s.gateway.close();
     await middle.close();
     const onDisk = readHandshake(pluginDataDir);
     assert.equal(onDisk.port, current.handshake.port);
-    const ancestors = onDisk.previousTokens;
-    assert.equal(ancestors?.length, 2, "私有握手只保留去重后的存活祖先");
-    assert.ok(ancestors?.every(({ pid }) => pid === process.pid));
-    assert.ok(tokens.slice(0, 2).every((token) => ancestors?.some((entry) => entry.token === token)));
+    assert.equal(onDisk.previousTokens, undefined, "新握手不再复制祖先令牌");
+    const registered = JSON.parse(readFileSync(join(pluginDataDir, "gateway-tokens.json"), "utf8")).tokens as Payload[];
+    assert.equal(registered.length, 1);
+    assert.ok(registered[0].pid === process.pid && registered[0].token === current.handshake.token);
   } finally {
     await Promise.all([middle.close(), last?.close()]);
   }
+});
+
+test("R4-B2 接班者正常先退出后，新 Gateway 仍在转录、回执、日志和入库时脱敏存活祖先", async (t) => {
+  const s = await setup(t);
+  const { threadId } = await s.send("握手空窗后的回执");
+  const { pluginDataDir, host } = s.fixture;
+  const options = { pluginDataDir, host, queuePollIntervalMs: 60_000 };
+  const middleToken = "t6-middle-only";
+  const middle = await startGateway({ ...options, scopedTokens: [{ token: middleToken, scopes: ["read"] }] });
+  await middle.close();
+
+  const handshakePath = join(pluginDataDir, "gateway.json");
+  const tokensPath = join(pluginDataDir, "gateway-tokens.json");
+  const ancestorTokens = [s.gateway.handshake.token, READ_TOKEN, WRITE_TOKEN];
+  assert.equal(existsSync(handshakePath), false);
+  const registered = JSON.parse(readFileSync(tokensPath, "utf8")).tokens as Payload[];
+  assert.equal(registered.length, ancestorTokens.length);
+  assert.ok(ancestorTokens.every((token) => registered.some((entry) => entry.pid === process.pid && entry.token === token)));
+
+  const logs: string[] = [];
+  const current = await startGateway({ ...options, logger: (line) => logs.push(line) });
+  const secret = ancestorTokens.join(" / ");
+  const masked = ancestorTokens.map(() => "[REDACTED]").join(" / ");
+  const post = async (path: string, body: Payload, status = 200) => {
+    const response = await fetch(`http://${current.handshake.host}:${current.handshake.port}${path}`, {
+      method: "POST", headers: { Authorization: `Bearer ${current.handshake.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    assert.equal(response.status, status);
+    const json = await response.text();
+    assert.ok(ancestorTokens.every((token) => !json.includes(token)), "响应不得泄露仍存活的祖先令牌");
+    return JSON.parse(json) as Payload;
+  };
+  try {
+    s.transcript(system(s.deliveredToB()[0].content), planner(secret));
+    s.setState(B, IDLE);
+    const outline = await post("/v1/messages/read", { conversation: B });
+    assert.equal((outline.turns as Payload[])[0].finalReplyPreview, masked);
+    const step = await post("/v1/messages/read", { conversation: B, mode: "step", stepIndex: 1 });
+    assert.equal(JSON.parse(String(step.content)).content, masked);
+    const receipt = await post("/v1/wait-reply", { threadId, timeoutSec: 1 });
+    assert.equal(receipt.finalReply, masked);
+
+    const reply = await post("/v1/messages/send", { fromConversationId: B, to: A, threadId, title: secret, content: secret });
+    const state = new GatewayDatabase(pluginDataDir);
+    try {
+      const stored = state.listThreadEnvelopes(String(threadId)).find(({ messageId }) => messageId === reply.messageId);
+      assert.ok(stored?.content === masked && stored.title === masked, "SQLite 只接收脱敏后的信封");
+    } finally {
+      state.close();
+    }
+    s.fixture.beforeDelivery = () => { throw new Error("祖先脱敏日志：" + secret); };
+    await post("/v1/messages/send", { to: C, content: "验证失败日志" }, 502);
+    assert.ok(logs.some((line) => line.includes("祖先脱敏日志：" + masked)));
+    assert.ok(ancestorTokens.every((token) => !logs.join("\n").includes(token)));
+
+    await s.gateway.close();
+    assert.equal(readHandshake(pluginDataDir).port, current.handshake.port);
+  } finally {
+    await current.close();
+  }
+  assert.equal(existsSync(handshakePath), false);
+  assert.equal(existsSync(tokensPath), false);
 });
 
 test("GatewayClient 换握手后的后续请求仍脱敏旧 Bearer，不依赖服务端代劳", async (t) => {
@@ -684,6 +751,42 @@ test("Gateway 交接保留非空闲屏障：元数据更新和旧 Stop 不放行
     await peer.close();
   }
 });
+
+for (const clearedBy of ["Stop", "RUNNING → IDLE"]) {
+  test(`R4-B1 ${clearedBy} 解除已知代次后，同代及旧代不能重建屏障，新代次仍阻塞`, async (t) => {
+    const s = await setup(t);
+    await s.stop({ fullyIdle: false, executionNum: 3 });
+    const queued = await s.send("等待代次 3 解除");
+    assert.equal(queued.deliveryStatus, "queued");
+    if (clearedBy === "Stop") {
+      await s.stop();
+      assert.equal(s.deliveredToB().length, 0, "无号 Stop 无权清除已知代次");
+      await s.stop({ executionNum: 3 });
+    } else {
+      s.setState(B, RUNNING);
+      await s.gateway.mailbox.drainTarget(B);
+      assert.equal(s.deliveredToB().length, 0);
+      s.setState(B, IDLE);
+      await s.gateway.mailbox.drainTarget(B);
+    }
+    assert.equal(s.deliveredToB().length, 1);
+    assert.ok(s.deliveredToB()[0].content.includes("messageId: " + queued.messageId + "\n"));
+
+    for (const executionNum of [3, 2]) await s.stop({ fullyIdle: false, executionNum });
+    s.setState(B, IDLE);
+    const immediate = await s.send("旧 Stop 不得拦截首封新消息", { ifBusy: "reject" });
+    assert.equal(immediate.deliveryStatus, "dispatched");
+
+    s.setState(B, IDLE);
+    await s.stop({ fullyIdle: false, executionNum: 4 });
+    const next = await s.send("新代次保持阻塞");
+    assert.equal(next.deliveryStatus, "queued");
+    await s.stop({ executionNum: 3 });
+    assert.equal(s.deliveredToB().length, 2);
+    await s.stop({ executionNum: 4 });
+    assert.equal(s.deliveredToB().length, 3);
+  });
+}
 
 test("同一 messageId 和 threadId 命中两个系统回合时，不返回其中任何一个", async (t) => {
   const s = await setup(t);
