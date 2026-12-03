@@ -427,10 +427,16 @@ test("R6-I1 单行引用的 Title 文本与普通多括号/标签标题不误判
   const plainTitle = `Conversation ID: ${FIRST} 与 ${SECOND}`;
   const bracketTitle = `对比 (${FIRST}) 与 (${SECOND}) 的日志`;
   const doubleLabelTitle = `排查 Conversation ID: ${FIRST} 与 Conversation ID: ${SECOND}`;
+  const labelPrefixTitle = `Conversation ID: 分析 (${FIRST}) 与 (${SECOND}) 的记录`;
+  const mixedMentionLiteralTitle = `说明：@[conversation:"甲"] (${FIRST}) 与未闭合 @[conversation 片段`;
+  const FOURTH = "44444444-1234-4567-89ab-cdef01234567";
+  const FIFTH = "55555555-1234-4567-89ab-cdef01234567";
   fixture.conversations = [
     { id: PRIMARY, annotations: { title: plainTitle } },
     { id: FIRST, annotations: { title: bracketTitle } },
     { id: SECOND, annotations: { title: doubleLabelTitle } },
+    { id: FOURTH, annotations: { title: labelPrefixTitle } },
+    { id: FIFTH, annotations: { title: mixedMentionLiteralTitle } },
   ];
   const directory = new Directory(fixture.host, { listProjectAliases: () => [] });
   for (const [reference, expectedId] of [
@@ -442,6 +448,8 @@ test("R6-I1 单行引用的 Title 文本与普通多括号/标签标题不误判
     [plainTitle, PRIMARY],
     [bracketTitle, FIRST],
     [doubleLabelTitle, SECOND],
+    [labelPrefixTitle, FOURTH],
+    [mixedMentionLiteralTitle, FIFTH],
   ] as const) {
     assert.equal((await directory.resolveConversation(reference)).id, expectedId, reference);
     assert.deepEqual(ids(await call("list_conversations", { query: reference })), [expectedId], reference);

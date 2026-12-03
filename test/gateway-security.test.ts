@@ -321,6 +321,44 @@ test("R6-I2 旧登记损坏或新版登记缺少归属时安全拒绝启动", as
   assert.ok([token, READ_TOKEN, WRITE_TOKEN].every((secret) => !logs.join("\n").includes(secret)));
 });
 
+test("R7-I2 同 PID 旧握手与接班者 scoped 令牌相同时先迁移旧握手，接班者退出后下任继续脱敏", async (t) => {
+  const { fixture } = await setup(t);
+  const { pluginDataDir, host } = fixture;
+  const tokensPath = join(pluginDataDir, "gateway-tokens-v2.json");
+  mkdirSync(pluginDataDir, { recursive: true });
+  publishHandshake(pluginDataDir, {
+    pid: process.pid, token: READ_TOKEN,
+    host: "127.0.0.1", port: 12346, startedAt: "2026-12-01T12:00:00Z", version: "0.1.0",
+  });
+
+  let legacyAlive = true;
+  const isPidAlive = (pid: number) => (pid === process.pid ? legacyAlive : false);
+  const successor = await startGateway({
+    pluginDataDir, host, csrfToken: FAKE_CSRF_TOKEN, isPidAlive,
+    scopedTokens: [{ token: READ_TOKEN, scopes: ["read"] }],
+  });
+  await successor.close();
+
+  assert.ok(existsSync(tokensPath), "旧握手令牌仍存活，接班者退出后不能丢失迁移记录");
+  assert.deepEqual(JSON.parse(readFileSync(tokensPath, "utf8")), {
+    tokens: [], legacyTokens: [{ pid: process.pid, token: READ_TOKEN }],
+  });
+
+  fixture.conversations = [{ id: "a1000000-1234-4567-89ab-cdef01234567", annotations: { title: `旧令牌 ${READ_TOKEN}` } }];
+  const next = await startGateway({ pluginDataDir, host, csrfToken: FAKE_CSRF_TOKEN, isPidAlive });
+  try {
+    const { status, json } = await call(next.handshake.port, "/v1/conversations", {
+      Authorization: `Bearer ${next.handshake.token}`,
+    });
+    assert.equal(status, 200);
+    assert.equal((json.conversations as { title: string }[])[0].title, "旧令牌 [REDACTED]");
+    legacyAlive = false;
+  } finally {
+    await next.close();
+  }
+  assert.equal(existsSync(tokensPath), false);
+});
+
 test("Sidecar CLI 按固定端口更换握手，SIGTERM 关闭监听并清理文件", { timeout: 10_000 }, async (t) => {
   const { fixture, start } = await setup(t);
   const first = await start();

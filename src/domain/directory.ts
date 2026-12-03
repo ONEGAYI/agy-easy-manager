@@ -13,14 +13,16 @@ import { normalizeWorkspacePaths, readWorkspacePaths, workspaceBasename } from "
 const LS_PAGE_SIZE = 100;
 const LS_MAX_PAGES = 20;
 const WORKSPACE_BATCH_SIZE = 8;
-const GUI_MENTION_PREFIX = /^@\[conversation(?::(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|((?!")[^\]\r\n]+)))?\][ \t]*/i;
+const GUI_MENTION_BODY = /@\[conversation(?::(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|((?!")[^\]\r\n]+)))?\][ \t]*/.source;
+const GUI_MENTION_PREFIX = new RegExp("^" + GUI_MENTION_BODY, "i");
+const GUI_FULL_MENTION = new RegExp(GUI_MENTION_BODY, "gi");
 const GUI_MENTION_MARKER = /@\[conversation/gi;
 const GUI_MENTION_ID = "\\((" + UUID_SOURCE + ")\\)";
 const GUI_MENTION_SUFFIX = new RegExp("^[^\\r\\n]*" + GUI_MENTION_ID + "$", "i");
 const GUI_LABEL_PREFIX = /Conversation ID[ \t]*:[ \t]*/.source;
-const GUI_LABEL_START = new RegExp("^" + GUI_LABEL_PREFIX, "i");
 const GUI_LABEL_SLOT = GUI_LABEL_PREFIX + '(?:('
   + UUID_SOURCE + ')(?![\\w-])|<(' + UUID_SOURCE + ')>|"(' + UUID_SOURCE + ')")';
+const GUI_LABEL_SLOT_START = new RegExp("^" + GUI_LABEL_SLOT, "i");
 const GUI_LABEL = new RegExp("^" + GUI_LABEL_SLOT + "[ \\t]*(,[ \\t]*Title:[^\\r\\n\\u2028\\u2029]*)?$", "i");
 const GUI_ID_SLOTS = new RegExp(GUI_MENTION_ID + "|\\b" + GUI_LABEL_SLOT, "gi");
 const hostPage = z.object({
@@ -45,14 +47,14 @@ function explicitReferenceId(input: string): string | undefined {
   const titleSuffix = label?.[4];
   // 仅合法单行标签的 Title 后缀和 mention 引号内的标题是文本，不参与槽位检查。
   const structure = (mention?.[1] ?? "") + "\n" + (titleSuffix ? selector.slice(0, -titleSuffix.length) : selector);
-  const labelStart = GUI_LABEL_START.test(selector);
-  const explicit = Boolean(mention || labelStart);
-  // 普通标题可以提到一个 mention；显式引用只能有已消费的边界，且结构区只能有一个 ID 槽位。
-  const markers = structure.match(GUI_MENTION_MARKER)?.length ?? 0;
+  const labelSlotStart = GUI_LABEL_SLOT_START.test(selector);
+  const explicit = Boolean(mention || labelSlotStart);
+  // 显式引用只允许已消费的边界和单个 ID 槽位；普通标题允许最多一个完整 mention（忽略未闭合字面片段）。
+  const markers = structure.match(explicit ? GUI_MENTION_MARKER : GUI_FULL_MENTION)?.length ?? 0;
   if (markers > (explicit ? 0 : 1) || (explicit && (structure.match(GUI_ID_SLOTS)?.length ?? 0) > 1)) {
     throw multipleIds();
   }
-  if (labelStart) return label?.[1] ?? label?.[2] ?? label?.[3];
+  if (labelSlotStart) return label?.[1] ?? label?.[2] ?? label?.[3];
   const ids = selector.split(/[\s,;()[\]]+/).filter(Boolean);
   if (ids.length > 1 && ids.every((id) => UUID.test(id))) throw multipleIds();
   if (mention) return GUI_MENTION_SUFFIX.exec(selector)?.[1];

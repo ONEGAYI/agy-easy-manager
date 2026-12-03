@@ -103,20 +103,22 @@ export function registerGatewayTokens(pluginDataDir: string, ownerId: string, ow
   const path = join(pluginDataDir, "gateway-tokens-v2.json");
   const current = readTokenFile(path, ownedTokenFile, { tokens: [] });
   const tokens = current.tokens.filter(({ pid }) => isAlive(pid));
-  for (const token of ownTokens) tokens.push({ ownerId, pid: process.pid, token });
-  if (tokens.length > MAX_LIVE_TOKENS) throw new Error("Too many live Gateway credentials to register");
 
   // 旧版独立登记文件只读不写；先校验再发布，避免拒绝启动时留下本实例的登记。
   const legacyFileTokens = readTokenFile(join(pluginDataDir, "gateway-tokens.json"), legacyTokenFile, { tokens: [] })
     .tokens.filter(({ pid }) => isAlive(pid));
-  // 即将被本实例覆盖的旧握手令牌（且未在旧登记或新版登记中）转存到 legacyTokens，确保跨两代交接不丢脱敏。
+  // 先用既有登记去重并转存即将被覆盖的旧握手存活令牌，再追加 ownTokens，
+  // 避免同 PID 接班者共用同一 scoped 令牌时漏迁移仍存活的旧实例握手。
   const legacyTokens = (current.legacyTokens ?? []).filter(({ pid }) => isAlive(pid));
   const tracked = (candidate: Credential) =>
     [...tokens, ...legacyFileTokens, ...legacyTokens].some(({ pid, token }) => pid === candidate.pid && token === candidate.token);
   for (const entry of readLegacyTokens(pluginDataDir)) {
     if (isAlive(entry.pid) && !tracked(entry)) legacyTokens.push(entry);
   }
-  if (legacyTokens.length > MAX_LIVE_TOKENS) throw new Error("Too many live Gateway credentials to register");
+  for (const token of ownTokens) tokens.push({ ownerId, pid: process.pid, token });
+  if (tokens.length > MAX_LIVE_TOKENS || legacyTokens.length > MAX_LIVE_TOKENS) {
+    throw new Error("Too many live Gateway credentials to register");
+  }
   publishPrivateJson(path, serializeOwnedTokens(tokens, legacyTokens));
 
   return {
