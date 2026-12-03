@@ -8,6 +8,7 @@ import {
 } from "../copy/agent-copy.js";
 import { conversationFilters, projectAliasInput, projectFilters, projectIdInput } from "../domain/discovery-contract.js";
 import { DomainError } from "../domain/errors.js";
+import { messageViewInput } from "../domain/message-view.js";
 import { createTextMatcher } from "../domain/search.js";
 import { createRedactor } from "../security/redaction.js";
 import { PACKAGE_NAME, VERSION } from "../version.js";
@@ -25,6 +26,12 @@ const inputs = {
   list_conversations: conversationFilters.extend({
     ...projectSearch.shape,
     project: conversationFilters.shape.project.describe(PARAM_DESCRIPTIONS.project),
+  }),
+  read_conversation_messages: messageViewInput.safeExtend({
+    conversation: messageViewInput.shape.conversation.describe(PARAM_DESCRIPTIONS.conversation),
+    mode: messageViewInput.shape.mode.describe(PARAM_DESCRIPTIONS["read_conversation_messages.mode"]),
+    query: messageViewInput.shape.query.describe(PARAM_DESCRIPTIONS.query),
+    matchMode: messageViewInput.shape.matchMode.describe(PARAM_DESCRIPTIONS.matchMode),
   }),
   manage_project_alias: z.strictObject({
     action: z.enum(["list", "set", "remove"]),
@@ -127,6 +134,11 @@ export function createMcpServer(client: GatewayClient): Server {
               : renderNextStep("list_conversations_last_page"),
           };
         });
+      }
+      case "read_conversation_messages": {
+        const parsed = inputs.read_conversation_messages.safeParse(args);
+        if (!parsed.success) return invalidArgument("read_conversation_messages");
+        return fromGateway("read_conversation_messages", () => client.readConversationMessages(parsed.data));
       }
       case "manage_project_alias": {
         const parsed = inputs.manage_project_alias.safeParse(args);

@@ -11,6 +11,7 @@ import { issueGatewayToken, TokenRegistry, type ScopedToken } from "./auth.js";
 import { publishHandshake, removeOwnedHandshake, type GatewayHandshake } from "./handshake.js";
 import { discoveryRoutes } from "./routes/discovery.js";
 import { hasBody, RequestBodyTooLarge, type HttpRoute } from "./routes/http.js";
+import { messageReadRoute } from "./routes/messages.js";
 import { readProjectStatus, type GatewayStatus } from "./status.js";
 
 const GATEWAY_HOST = "127.0.0.1";
@@ -100,6 +101,7 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
         };
       } },
       ...discoveryRoutes(directory, database),
+      messageReadRoute(directory, host.appDataDir, redact.text),
     ];
 
     function sendJson(response: ServerResponse, code: number, payload: object) {

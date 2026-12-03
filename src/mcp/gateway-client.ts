@@ -5,6 +5,7 @@ import {
   type ConversationFilters, type ProjectAliasAction, type ProjectFilters,
 } from "../domain/discovery-contract.js";
 import { DomainError, domainErrorCodes } from "../domain/errors.js";
+import { messageViewResults, type MessageView, type MessageViewInput } from "../domain/message-view.js";
 import { readHandshake, type GatewayHandshake } from "../gateway/handshake.js";
 import { gatewayStatusSchema, type GatewayStatus } from "../gateway/status.js";
 import { LoopbackTransportError, requestLoopbackJson, type LoopbackMethod } from "../security/loopback-http.js";
@@ -133,6 +134,12 @@ export class GatewayClient {
 
   listConversations(filters: ConversationFilters = {}) {
     return this.requestJson(withQuery("/v1/conversations", filters), { schema: conversationListing });
+  }
+
+  readConversationMessages(params: MessageViewInput): Promise<MessageView> {
+    return this.requestJson<MessageView>("/v1/messages/read", {
+      method: "POST", body: params, schema: messageViewResults[params.mode ?? "outline"],
+    });
   }
 
   manageProjectAlias(action: ProjectAliasAction) {
