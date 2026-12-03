@@ -54,6 +54,7 @@ export const deleteConversationResult = z.discriminatedUnion("dryRun", [
   z.object({
     dryRun: z.literal(false), deletedIds: z.array(conversationSummary.shape.id),
     failed: z.array(z.object({ id: conversationSummary.shape.id, error: z.string() })).optional(),
+    auditPendingId: z.int().positive().optional(),
   }),
 ]);
 

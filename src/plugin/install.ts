@@ -1,6 +1,7 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
-  closeSync, copyFileSync, cpSync, fstatSync, globSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync,
+  closeSync, copyFileSync, cpSync, fstatSync, globSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync,
   realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -14,6 +15,7 @@ export interface InstallPluginOptions {
   repoRoot: string;
   onStep?: (step: InstallStep) => void;
   includeProdDependencies?: boolean;
+  buildIsolatedDist?: boolean;
 }
 
 type RuntimePackage = {
@@ -27,7 +29,7 @@ type RuntimePackage = {
 type LockedPackage = { version: string; dev?: boolean; optional?: boolean };
 
 const entrypoints = ["gateway", "mcp", "hooks"].map((dir) => join(dir, "cli.js"));
-const INSTALL_LOCK_TIMEOUT_MS = 3_000;
+const INSTALL_LOCK_TIMEOUT_MS = 60_000;
 const lockSleep = new Int32Array(new SharedArrayBuffer(4));
 
 function readJson<T>(path: string): T {
@@ -145,16 +147,39 @@ function writeFileAtomically(path: string, contents: string): void {
   }
 }
 
-export function installPlugin({ targetDir, repoRoot, onStep, includeProdDependencies = true }: InstallPluginOptions): void {
+export function installPlugin({
+  targetDir, repoRoot, onStep, includeProdDependencies = true, buildIsolatedDist = false,
+}: InstallPluginOptions): void {
   const target = normalizePath(targetDir);
   const source = normalizePath(repoRoot);
   assertTargetPath(source, target);
-  withInstallLock(target, () => installLocked(target, source, includeProdDependencies, onStep));
+  withInstallLock(target, () => {
+    const upgrading = validateTarget(target, includeProdDependencies);
+    if (!buildIsolatedDist) {
+      installLocked(target, source, join(source, "dist"), upgrading, includeProdDependencies, onStep);
+      return;
+    }
+    const parent = dirname(target);
+    const isolatedDist = mkdtempSync(join(parent, ".agy-easy-manager-build-"));
+    try {
+      const compiler = join("node_modules", "typescript", "bin", "tsc");
+      requireFiles(source, [compiler], "；请先在仓库执行 npm ci。");
+      execFileSync(process.execPath, [join(source, compiler), "-p", "tsconfig.build.json", "--outDir", isolatedDist], {
+        cwd: source, windowsHide: true, stdio: "inherit", timeout: 45_000,
+      });
+      installLocked(target, source, isolatedDist, upgrading, includeProdDependencies, onStep);
+    } finally {
+      const resolved = realpathSync(isolatedDist);
+      if (relative(parent, resolved) !== basename(isolatedDist)) throw new Error("隔离构建目录已改变，未自动移除：" + isolatedDist);
+      rmSync(resolved, { recursive: true });
+    }
+  });
 }
 
-function installLocked(target: string, repoRoot: string, includeProdDependencies: boolean, onStep: InstallPluginOptions["onStep"]): void {
-  const upgrading = validateTarget(target, includeProdDependencies);
-  const sourceDist = join(repoRoot, "dist");
+function installLocked(
+  target: string, repoRoot: string, sourceDist: string, upgrading: boolean,
+  includeProdDependencies: boolean, onStep: InstallPluginOptions["onStep"],
+): void {
   const runtimeFiles = new Set([
     ...entrypoints,
     ...globSync("**/*.ts", { cwd: join(repoRoot, "src") })

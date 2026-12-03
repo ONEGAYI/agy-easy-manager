@@ -53,11 +53,11 @@ export function discoveryRoutes(
   database: Pick<GatewayDatabase, "listProjectAliases" | "setProjectAlias" | "removeProjectAlias">,
 ): HttpRoute[] {
   return [
-    { path: "/v1/projects", method: "GET", scope: "read", async run({ query }) {
-      return { projects: await directory.listProjects(parse(projectFilters, queryValues(query))) };
+    { path: "/v1/projects", method: "GET", scope: "read", async run({ query, signal }) {
+      return { projects: await directory.listProjects(parse(projectFilters, queryValues(query)), signal) };
     } },
-    { path: "/v1/conversations", method: "GET", scope: "read", run({ query }) {
-      return directory.listConversations(parse(conversationFilters, queryValues(query, true)));
+    { path: "/v1/conversations", method: "GET", scope: "read", run({ query, signal }) {
+      return directory.listConversations(parse(conversationFilters, queryValues(query, true)), signal);
     } },
     { path: "/v1/project-aliases", method: "GET", scope: "read", run() {
       return { aliases: database.listProjectAliases() };

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdirSync, truncateSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, truncateSync, writeFileSync } from "node:fs";
+import { request } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -216,8 +218,9 @@ test("T3 通过 Stdio MCP 与真实 Gateway 读取跨 Project 的三层 Message 
 
   await t.test("step 优先取完整原文，脱敏后分页，完整文件缺步时回退", async () => {
     const raw = data.full[data.drillIndex];
-    const chars = [...masked(raw)];
-    const limit = [...raw.slice(0, raw.indexOf(FAKE_CSRF_TOKEN))].length + 4;
+    const canonical = JSON.stringify(JSON.parse(raw));
+    const chars = [...masked(canonical)];
+    const limit = [...canonical.slice(0, canonical.indexOf(FAKE_CSRF_TOKEN))].length + 4;
     const args = { mode: "step", stepIndex: data.drillIndex, limit };
     const identity = { conversationId: TARGET, projectId: PROJECT, stepIndex: data.drillIndex,
       sourceFile: "transcript_full.jsonl", totalChars: chars.length };
@@ -233,6 +236,34 @@ test("T3 通过 Stdio MCP 与真实 Gateway 读取跨 Project 的三层 Message 
       conversationId: TARGET, projectId: PROJECT, stepIndex: index, sourceFile: "transcript.jsonl",
       totalChars: data.compact[index].length, offset: 0, limit: 4_000, content: data.compact[index], hasMore: false,
     });
+  });
+
+  await t.test("L2 跨页前遮蔽 Unicode 转义的 CSRF 和 Bearer，包括嵌套值与键名", async () => {
+    const token = live.handshake.token;
+    const escape = (secret: string) => [...secret].map((char) => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0")).join("");
+    const row = JSON.stringify({
+      step_index: 900, type: "GENERIC", content: [FAKE_CSRF_TOKEN, { [token]: token }],
+      nested: { [FAKE_CSRF_TOKEN]: token },
+    }).replaceAll(FAKE_CSRF_TOKEN, escape(FAKE_CSRF_TOKEN)).replaceAll(token, escape(token));
+    writeTranscripts(fixture.appDataDir, TARGET, data.compact, [...data.full, row]);
+    let content = "", offset = 0;
+    for (;;) {
+      const page = await read({ mode: "step", stepIndex: 900, offset, limit: 11 });
+      content += page.content;
+      if (!page.hasMore) {
+        assert.equal(page.totalChars, [...content].length);
+        break;
+      }
+      assert.equal(page.nextOffset, offset += 11);
+    }
+    assert.deepEqual(JSON.parse(content), {
+      step_index: 900, type: "GENERIC", content: ["[REDACTED]", { "[REDACTED]": "[REDACTED]" }],
+      nested: { "[REDACTED]": "[REDACTED]" },
+    });
+    const malformed = `{"step_index":901,"type":"GENERIC","content":"${escape(FAKE_CSRF_TOKEN)} / ${token}`;
+    writeTranscripts(fixture.appDataDir, TARGET, data.compact, [...data.full, row, malformed]);
+    assert.equal((await read({ mode: "step", stepIndex: 901 })).content,
+      '{"step_index":901,"type":"GENERIC","content":"[REDACTED] / [REDACTED]');
   });
 
   await t.test("零轮、无有效步骤、未知会话与不存在的步号均报告 NOT_FOUND", async () => {
@@ -327,4 +358,45 @@ test("转录拒绝超大单行与超大文件；L2 命中首行也不能绕过�
   };
   await assert.rejects(readMessageView({ conversation: TARGET, mode: "step", stepIndex: 0 }, source),
     { code: "TRANSCRIPT_LIMIT_EXCEEDED", message: /文件.*上限/ });
+});
+
+test("HTTP 请求断连关闭在读转录流，不继续扫描剩余内容", { timeout: 5_000 }, async (t) => {
+  const fixture = await createFakeAntigravityHost();
+  t.after(() => fixture.close());
+  fixture.conversations = [{ id: TARGET }];
+  const line = JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "x".repeat(1000) });
+  const raw = (line + "\n").repeat(4_000);
+  const transcript = fixture.writeTranscript(TARGET, raw);
+  const gateway = await startGateway({ pluginDataDir: fixture.pluginDataDir, host: fixture.host, csrfToken: FAKE_CSRF_TOKEN });
+  try {
+    const original = fs.createReadStream;
+    const started = Promise.withResolvers<{ stream: ReturnType<typeof original>; signal?: AbortSignal }>();
+    const mock = t.mock.method(fs, "createReadStream", (...[path, options]: Parameters<typeof original>) => {
+      if (path !== transcript || !options || typeof options === "string") return original(path, options);
+      const stream = original(path, { ...options, highWaterMark: 1_024 });
+      started.resolve({ stream, signal: options.signal ?? undefined });
+      return stream;
+    });
+    syncBuiltinESMExports();
+    const body = JSON.stringify({ conversation: TARGET });
+    const req = request({ hostname: "127.0.0.1", port: gateway.handshake.port, path: "/v1/messages/read", method: "POST", agent: false,
+      headers: { Authorization: "Bearer " + gateway.handshake.token, "Content-Length": Buffer.byteLength(body) } });
+    req.on("error", () => {});
+    req.end(body);
+    try {
+      const { stream, signal } = await started.promise;
+      req.destroy();
+      await t.waitFor(() => {
+        assert.equal(signal?.aborted, true);
+        assert.equal(stream.closed, true);
+      }, { timeout: 700 });
+      assert.ok(stream.bytesRead < raw.length);
+    } finally {
+      req.destroy();
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+  } finally {
+    await gateway.close();
+  }
 });

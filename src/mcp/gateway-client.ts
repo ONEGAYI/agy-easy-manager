@@ -25,6 +25,7 @@ class RetryHandshake extends Error {
 }
 
 const gatewayBusinessStatuses = [400, 404, 409, 410, 413, 422, 429, 502, 503];
+const MAX_RECENT_BEARERS = 8;
 const gatewayError = z.object({
   error: z.string(),
   code: z.enum(domainErrorCodes),
@@ -100,6 +101,7 @@ export class GatewayClient {
   readonly #csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN;
   readonly #handshakeWaitMs: number;
   readonly #handshakePollMs: number;
+  readonly #recentBearers = new Set<string>();
   #connection?: GatewayHandshake;
 
   constructor(
@@ -111,7 +113,7 @@ export class GatewayClient {
   }
 
   redactor(...attemptedTokens: string[]) {
-    return createRedactor([this.#csrfToken, this.#connection?.token, ...attemptedTokens]);
+    return createRedactor([this.#csrfToken, ...this.#recentBearers, this.#connection?.token, ...attemptedTokens]);
   }
 
   async #waitForHandshake(previous?: GatewayHandshake, signal?: AbortSignal, requestDeadline = Infinity): Promise<GatewayHandshake | undefined> {
@@ -121,6 +123,9 @@ export class GatewayClient {
       if (performance.now() >= requestDeadline) return undefined;
       try {
         const latest = readHandshake(this.pluginDataDir);
+        this.#recentBearers.delete(latest.token);
+        this.#recentBearers.add(latest.token);
+        if (this.#recentBearers.size > MAX_RECENT_BEARERS) this.#recentBearers.delete(this.#recentBearers.values().next().value!);
         if (!previous || !sameConnection(previous, latest)) return latest;
       } catch {
         // 握手可能尚未发布或无效，不透出文件原文。

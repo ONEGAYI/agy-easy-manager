@@ -309,6 +309,28 @@ test("普通标题内的 Conversation ID 不改写寻址；短前缀与精确标
   assert.deepEqual(ids(await call("list_conversations", { query: PRIMARY })), [PRIMARY]);
 });
 
+test("多重 GUI ID（含重复）在解析、检索和改标注前一律拒绝", async (t) => {
+  const { fixture, call } = await setup(t);
+  seed(fixture);
+  const directory = new Directory(fixture.host, { listProjectAliases: () => [] });
+  for (const reference of [
+    `@[conversation] (${FIRST}) (${SECOND})`,
+    `@[conversation] (${FIRST}) (${FIRST.toUpperCase()})`,
+    `Conversation ID: <${FIRST}>, Title: 另一个 Conversation ID: ${SECOND}`,
+    `(${FIRST}) (${SECOND})`,
+  ]) {
+    await assert.rejects(directory.resolveConversation(reference), { code: "INVALID_ARGUMENT" });
+    await call("list_conversations", { query: reference }, "INVALID_ARGUMENT");
+    await call("update_conversation", { conversation: reference, pinned: true }, "INVALID_ARGUMENT");
+  }
+  assert.equal(fixture.conversationCalls.length, 0);
+  for (const reference of [`@[conversation] 共同标题 (${FIRST})`, `Conversation ID: <${FIRST}>, Title: 共同标题`]) {
+    assert.equal((await directory.resolveConversation(reference)).id, FIRST);
+    assert.deepEqual(ids(await call("list_conversations", { query: reference })), [FIRST]);
+    assert.equal((await call("update_conversation", { conversation: reference, pinned: true })).id, FIRST);
+  }
+});
+
 test("T2 Stdio：分页游标在宿主重排和删除锚点后仍不漏页，nextStep 逐字对齐", async (t) => {
   const { fixture, call } = await setup(t);
   const expected = Array.from({ length: 105 }, (_, index) =>
@@ -537,6 +559,49 @@ test("并发正则查询达到 Worker 上限后拒绝新请求，Gateway 等待�
     syncBuiltinESMExports();
     await gateway.close();
     await pending;
+  }
+});
+
+test("HTTP 正则请求断连立即终止 Worker，额满时腾出槽位给后续请求", { timeout: 6_000 }, async (t) => {
+  const { gateway, fixture, http } = await setup(t);
+  seed(fixture);
+  const ActualWorker = workerThreads.Worker;
+  const stalled = new Set<InstanceType<typeof ActualWorker>>();
+  const entered = Promise.withResolvers<void>();
+  let workers = 0;
+  workerThreads.Worker = class extends ActualWorker {
+    constructor(filename: string | URL, options?: ConstructorParameters<typeof ActualWorker>[1]) {
+      const hold = ++workers <= 2;
+      super(hold ? "setInterval(() => {}, 1000)" : filename, hold ? { eval: true } : options);
+      if (hold) {
+        stalled.add(this);
+        this.once("exit", () => stalled.delete(this));
+        if (stalled.size === 2) entered.resolve();
+      }
+    }
+  };
+  syncBuiltinESMExports();
+  const path = "/v1/conversations?query=review&matchMode=regex";
+  const requests = Array.from({ length: 2 }, () => {
+    const req = request({ hostname: "127.0.0.1", port: gateway.handshake.port, path, agent: false,
+      headers: { Authorization: "Bearer " + READ_TOKEN } });
+    req.on("error", () => {});
+    return req.end();
+  });
+  try {
+    await entered.promise;
+    assert.equal((await http("GET", path, READ_TOKEN)).status, 503);
+    requests[0].destroy();
+    await t.waitFor(() => assert.equal(stalled.size, 1), { timeout: 650 });
+    const later = await http("GET", path, READ_TOKEN);
+    assert.equal(later.status, 200);
+    assert.deepEqual(ids(later.json), [FIRST, SECOND]);
+    requests[1].destroy();
+    await t.waitFor(() => assert.equal(stalled.size, 0), { timeout: 650 });
+  } finally {
+    for (const req of requests) req.destroy();
+    workerThreads.Worker = ActualWorker;
+    syncBuiltinESMExports();
   }
 });
 

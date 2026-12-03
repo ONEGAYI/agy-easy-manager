@@ -12,10 +12,10 @@ import { createRedactor } from "../security/redaction.js";
 import { GatewayDatabase } from "../state/database.js";
 import { VERSION } from "../version.js";
 import { issueGatewayToken, TokenRegistry, type ScopedToken } from "./auth.js";
-import { publishHandshake, removeOwnedHandshake, type GatewayHandshake } from "./handshake.js";
+import { publishHandshake, readHandshakeToken, removeOwnedHandshake, type GatewayHandshake } from "./handshake.js";
 import { discoveryRoutes } from "./routes/discovery.js";
 import { hooksRoutes } from "./routes/hooks.js";
-import { hasBody, RequestBodyTooLarge, type HttpRoute } from "./routes/http.js";
+import { hasBody, RequestBodyTooLarge, responseLifetime, type HttpRoute } from "./routes/http.js";
 import { lifecycleRoutes } from "./routes/lifecycle.js";
 import { mailboxRoutes } from "./routes/mailbox.js";
 import { messageReadRoute } from "./routes/messages.js";
@@ -140,8 +140,11 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
         };
       } },
       ...discoveryRoutes(directory, database),
-      messageReadRoute(directory, host.appDataDir, redact.text),
-      ...lifecycleRoutes(new ConversationLifecycle(host, directory, database, { signal: probes.signal, now: options.now })),
+      messageReadRoute(directory, host.appDataDir, redact.text, probes.signal),
+      ...lifecycleRoutes(new ConversationLifecycle(host, directory, database, {
+        signal: probes.signal, now: options.now,
+        onAuditError: (id, error) => log("Delete result audit pending (intent audit " + id + ")", error),
+      })),
       ...mailboxRoutes(mailbox),
       ...hooksRoutes(waitReplies),
     ];
@@ -153,7 +156,7 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
       }).end(redact.json(payload));
     }
 
-    async function handle(request: IncomingMessage, response: ServerResponse) {
+    async function handle(request: IncomingMessage, response: ServerResponse, signal: AbortSignal) {
       const headers = request.headersDistinct;
       const authority = headers.host?.length === 1 ? headers.host[0] : undefined;
       if (!isLoopbackAuthority(authority) || headers.origin !== undefined) {
@@ -195,15 +198,16 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
         response,
         query: new URLSearchParams(target.slice(path.length + 1)),
         captures: matched.captures,
-        signal: probes.signal,
+        signal,
       });
-      if (probes.signal.aborted || response.destroyed) return response.destroy();
+      if (signal.aborted || response.destroyed) return response.destroy();
       return sendJson(response, 200, payload);
     }
 
     function dispatch(request: IncomingMessage, response: ServerResponse) {
-      void handle(request, response).catch((error: unknown) => {
-        if (probes.signal.aborted || response.destroyed || response.headersSent) return response.destroy();
+      const { signal, dispose } = responseLifetime(response, probes.signal);
+      void handle(request, response, signal).catch((error: unknown) => {
+        if (signal.aborted || response.destroyed || response.headersSent) return response.destroy();
         if (error instanceof DomainError) {
           if (error instanceof RequestBodyTooLarge || (hasBody(request) && !request.readableEnded)) {
             response.setHeader("Connection", "close");
@@ -217,7 +221,7 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
         }
         log("Gateway request failed", error);
         return sendJson(response, 500, { error: "Internal Server Error" });
-      });
+      }).finally(dispose);
     }
     server = createServer({ requireHostHeader: false, maxHeaderSize: 16_384 }, dispatch);
     server.maxHeadersCount = 0;
@@ -238,6 +242,7 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
       startedAt: new Date().toISOString(),
     });
     database.withWriteLock(() => {
+      redact.addSecrets([readHandshakeToken(pluginDataDir)]);
       publishHandshake(pluginDataDir, handshake);
       published = true;
     });

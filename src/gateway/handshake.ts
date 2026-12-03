@@ -52,6 +52,16 @@ export function readHandshake(pluginDataDir: string): GatewayHandshake {
   return handshakeSchema.parse(JSON.parse(readFileSync(handshakePath(pluginDataDir), "utf8")));
 }
 
+export function readHandshakeToken(pluginDataDir: string): string | undefined {
+  try {
+    const previous = JSON.parse(readFileSync(handshakePath(pluginDataDir), "utf8")) as { token?: unknown } | null;
+    const token = previous?.token;
+    if (typeof token === "string" && GATEWAY_TOKEN_PATTERN.test(token)) return token;
+  } catch {
+    // 缺失、不可读或损坏的旧握手不参与交接。
+  }
+}
+
 export async function readHandshakeAsync(pluginDataDir: string, signal: AbortSignal): Promise<GatewayHandshake> {
   return handshakeSchema.parse(JSON.parse(await readFile(handshakePath(pluginDataDir), { encoding: "utf8", signal })));
 }

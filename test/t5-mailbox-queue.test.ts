@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { unlinkSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { truncateSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
@@ -442,6 +443,23 @@ test("首轮未写入有效步骤前不会出队唤醒", async (t) => {
   assert.equal(parseEnvelopeHeader(fixture.deliveries[0].content)?.messageId, queued.messageId);
 });
 
+test("转录超过读取体积上限时，首行有效仍可立即发信和出队", async (t) => {
+  const { fixture, gateway, call, setRunState } = await setup(t, { queuePollIntervalMs: 60_000 });
+  const transcript = fixture.writeTranscript(LOCAL);
+  // 仅扩展文件长度：起轮探测不需要读取后续内容。
+  truncateSync(transcript, 64 * 1024 * 1024 + 1);
+  await call("read_conversation_messages", { conversation: LOCAL }, "TRANSCRIPT_LIMIT_EXCEEDED");
+  const immediate = await call("send_message", { to: LOCAL, content: "大历史仍可立即发信" });
+  assert.equal(immediate.deliveryStatus, "dispatched");
+  setRunState(LOCAL, "RUN_STATE_RUNNING");
+  const queued = await call("send_message", { to: LOCAL, content: "大历史仍可排队" });
+  assert.equal(queued.deliveryStatus, "queued");
+  setRunState(LOCAL, "RUN_STATE_IDLE");
+  await gateway.mailbox.drainTarget(LOCAL);
+  assert.deepEqual(fixture.deliveries.map(({ content }) => parseEnvelopeHeader(content)?.messageId),
+    [immediate.messageId, queued.messageId]);
+});
+
 test("关闭时在途派发停止等待，未确认的信封不自动重派", async (t) => {
   const { fixture, gateway, call, setRunState } = await setup(t, { queuePollIntervalMs: 60_000, shutdownTimeoutMs: 150 });
   setRunState(LOCAL, "RUN_STATE_RUNNING");
@@ -532,6 +550,50 @@ test("Gateway 启动恢复崩溃遗留的 dispatching；不重派、不撤回且
   assert.equal((await call("gateway_status")).queuedEnvelopeCount, 0);
   await call("send_message", { to: LOCAL, content: "进程崩溃时未确认" }, "DUPLICATE_MESSAGE");
   assert.equal(fixture.deliveries.length, 0);
+});
+
+test("旧认领者在新 Gateway 启动后退出，下轮认领只派发下一条排队信封", { timeout: 12_000 }, async (t) => {
+  const { fixture, gateway, start, call, setRunState } = await setup(t, { queuePollIntervalMs: 60_000 });
+  setRunState(LOCAL, "RUN_STATE_RUNNING");
+  const first = await call("send_message", { to: LOCAL, content: "旧实例在途" });
+  const next = await call("send_message", { to: LOCAL, threadId: first.threadId, content: "交接后派发" });
+  const databaseModule = new URL("../state/database.js", import.meta.url).href;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `
+    import { GatewayDatabase } from ${JSON.stringify(databaseModule)};
+    const [dir, target, messageId] = process.argv.slice(1);
+    const db = new GatewayDatabase(dir);
+    if (db.claimNextQueuedEnvelope(target, "pid:" + process.pid + ":old", new Date().toISOString())?.messageId !== messageId)
+      throw new Error("fixture did not claim the persisted head");
+    process.stdout.write("claimed");
+    process.stdin.resume().once("end", () => process.exit(42));
+  `, fixture.pluginDataDir, LOCAL, String(first.messageId)], {
+    windowsHide: true, stdio: "pipe", timeout: 8_000,
+  });
+  const closed = once(child, "close");
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+  try {
+    assert.deepEqual(await Promise.race([once(child.stdout, "data").then(([chunk]) => String(chunk).trim()),
+      closed.then(() => stderr)]), "claimed");
+    const peer = await start();
+    setRunState(LOCAL, "RUN_STATE_IDLE");
+    await peer.mailbox.drainTarget(LOCAL);
+    assert.equal(fixture.deliveries.length, 0, "活着的旧认领所有者不得被回收");
+    const history = async () => ((await call("manage_queue", { mode: "thread_detail", threadId: first.threadId }))
+      .envelopes as Payload[]).map(({ messageId, status }) => [messageId, status]);
+    assert.deepEqual(await history(), [[first.messageId, "dispatching"], [next.messageId, "queued"]]);
+
+    child.stdin.end();
+    assert.deepEqual(await closed, [42, null], stderr);
+    // 原服务仍在，但真正持有 DB 认领的子进程已退出。两实例都可检查，仍只能派发一次。
+    await Promise.all([gateway.mailbox.drainTarget(LOCAL), peer.mailbox.drainTarget(LOCAL)]);
+    assert.deepEqual(await history(), [[first.messageId, "delivery_unknown"], [next.messageId, "dispatched"]]);
+    assert.deepEqual(fixture.deliveries.map(({ content }) => parseEnvelopeHeader(content)?.messageId), [next.messageId]);
+  } finally {
+    child.stdin.end();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await closed;
+  }
 });
 
 test("删除目标使挂起信封不可投递并停止探测；宿主暂不可用时保留队列", async (t) => {

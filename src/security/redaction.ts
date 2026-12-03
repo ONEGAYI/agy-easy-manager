@@ -1,6 +1,12 @@
 export function createRedactor(secrets: string | readonly (string | undefined)[] | undefined = process.env.ANTIGRAVITY_CSRF_TOKEN) {
   const list = typeof secrets === "string" ? [secrets] : secrets ?? [];
-  const unique = [...new Set(list.filter((secret): secret is string => Boolean(secret)))].sort((a, b) => b.length - a.length);
+  const known = new Set<string>();
+  let unique: string[] = [];
+  function addSecrets(secrets: readonly (string | undefined)[]) {
+    for (const secret of secrets) if (secret) known.add(secret);
+    unique = [...known].sort((a, b) => b.length - a.length);
+  }
+  addSecrets(list);
   function text(value: string): string {
     let pieces: (string | null)[] | undefined;
     for (const secret of unique) {
@@ -22,6 +28,7 @@ export function createRedactor(secrets: string | readonly (string | undefined)[]
 
   return {
     text,
+    addSecrets,
     details(error: unknown): string {
       return text(error instanceof Error ? error.stack ?? error.message : message(error));
     },
@@ -30,16 +37,28 @@ export function createRedactor(secrets: string | readonly (string | undefined)[]
       return new Error(text(`${context}: ${message(error)}`));
     },
     json(value: unknown): string {
-      return JSON.stringify(value, (_key, item: unknown) => {
-        if (typeof item === "string") return text(item);
-        if (!item || typeof item !== "object" || Array.isArray(item) || !unique.length) return item;
-        const entries = Object.entries(item);
-        const keys = entries.map(([key]) => text(key));
-        return entries.some(([key], index) => key !== keys[index])
-          ? Object.fromEntries(entries.map(([, entry], index) => [keys[index], entry])) : item;
-      });
+      return unique.length ? serializeRedactedJson(value, text) : JSON.stringify(value);
     },
   };
 }
 
 export type Redactor = ReturnType<typeof createRedactor>;
+
+/** JSON.stringify 依次访问解码后的每层键和值，包括数组内嵌对象。 */
+export function serializeRedactedJson(value: unknown, redactText: Redactor["text"]): string {
+  return JSON.stringify(value, (_key, item: unknown) => {
+    if (typeof item === "string") return redactText(item);
+    if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+    const entries = Object.entries(item);
+    const keys = entries.map(([key]) => redactText(key));
+    return entries.some(([key], index) => key !== keys[index])
+      ? Object.fromEntries(entries.map(([, entry], index) => [keys[index], entry])) : item;
+  });
+}
+
+export function redactUnparsedLine(line: string, redactText: Redactor["text"]): string {
+  const raw = redactText(line);
+  const decoded = raw.replace(/\\u([\da-f]{4})/gi, (_escape, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)));
+  const safe = redactText(decoded);
+  return safe !== decoded ? safe : raw;
+}

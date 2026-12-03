@@ -79,7 +79,7 @@ async function waitForReady(call, target, pollMs) {
   if (!ready) throw new Error("60 秒内未看到 flash_lite 初始化回合完成且目标空闲。");
 }
 
-async function readWakeTurn(call, target, reply, sent) {
+async function readWakeTurn(call, target, reply, sent, wakeMarker) {
   const conversation = target.id;
   const outline = await call("read_conversation_messages", { conversation, mode: "outline" });
   const pointed = outline.turns.find(({ turnIndex }) => turnIndex === reply.turnIndex);
@@ -101,6 +101,7 @@ async function readWakeTurn(call, target, reply, sent) {
     || turn.finalReplyStepIndex > pointed.stepRange[1]) {
     throw new Error("L1 turns 未返回本次信封对应的最终回复步号。");
   }
+  if (!turn.finalReply?.includes(wakeMarker)) throw new Error("L1 turns 最终回复缺少本次唤醒的预期标记。");
 
   const stepIndex = turn.finalReplyStepIndex;
   const parts = [];
@@ -129,6 +130,7 @@ async function readWakeTurn(call, target, reply, sent) {
     || (Array.isArray(row.tool_calls) && row.tool_calls.length > 0)) {
     throw new Error("L2 step 不是本次唤醒的最终回复。");
   }
+  if (!row.content.includes(wakeMarker)) throw new Error("L2 step 最终回复缺少本次唤醒的预期标记。");
 }
 
 async function recoverIdentity(call, target, timeoutMs, pollMs) {
@@ -181,6 +183,7 @@ export async function runSmokeScenario(call, {
     : "未选出两个独立 Project；回退为双会话烟测，不验收跨项目路由。可用 --project-a / --project-b 指定。");
 
   const marker = "agy-smoke-" + randomUUID();
+  const wakeMarker = "AGY_SMOKE_WAKE_OK_" + marker;
   const attempts = [];
   let cleanupFailed = false;
   try {
@@ -198,7 +201,7 @@ export async function runSmokeScenario(call, {
     const [source, target] = attempts;
     const sent = await call("send_message", {
       to: target.id, fromConversationId: source.id, ifBusy: "reject",
-      content: "验证本地跨会话唤醒。只回复 AGY_SMOKE_WAKE_OK；不调用工具，不访问文件。",
+      content: "验证本地跨会话唤醒。只回复 " + wakeMarker + "；不调用工具，不访问文件。",
     });
     if (sent.deliveryStatus !== "dispatched" || !sameId(sent.targetConversationId, target.id) || sent.targetProjectId !== target.project) {
       throw new Error("send_message 未向 Project B 的测试会话派发。");
@@ -208,7 +211,7 @@ export async function runSmokeScenario(call, {
       || reply.messageId !== sent.messageId || !sameId(reply.conversationId, target.id)) {
       throw new Error("wait_reply 未确认本次唤醒对应的完成回执。");
     }
-    await readWakeTurn(call, target, reply, sent);
+    await readWakeTurn(call, target, reply, sent, wakeMarker);
     log("已验证 send_message → wait_reply → 完整 outline → turns → L2 分片。");
   } finally {
     for (const target of attempts) {

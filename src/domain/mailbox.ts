@@ -8,7 +8,7 @@ import type { Directory } from "./directory.js";
 import { UUID, type ConversationSummary } from "./discovery-contract.js";
 import { DomainError } from "./errors.js";
 import { mailboxId, type Envelope, type ManageQueueAction, type SendMessageInput, type SendMessageResult } from "./mailbox-contract.js";
-import { hasTranscriptStart } from "./message-view.js";
+import { hasInitializedTurnPrefix } from "./message-view.js";
 
 const ENVELOPE_MARKER = "[agy-easy-manager envelope]";
 const IDLE = "RUN_STATE_IDLE";
@@ -17,6 +17,15 @@ const localDispatchOwners = new Set<string>();
 
 type Target = Pick<ConversationSummary, "id" | "projectId" | "runState">;
 type DispatchLock = { dispatch?: Promise<void> };
+type Routing = NonNullable<Awaited<ReturnType<Directory["getConversationRouting"]>>>;
+type NonIdleBarrier = {
+  anchoring: boolean;
+  anchorUpdateTime: number;
+  lastRunState: Routing["runState"];
+  seenRunningAfterBarrier: boolean;
+  nextProbe: number;
+  observedProbe: number;
+};
 export type EnvelopeHeader = Pick<Envelope, "messageId" | "threadId" | "fromConversationId" | "hopCount">;
 export type EnvelopeEvent = Readonly<
   | { type: "enqueued" | "dispatched" | "failed" | "delivery_unknown" | "cancelled"; envelope: Readonly<Envelope> }
@@ -58,7 +67,8 @@ function missingAsUndefined(error: unknown): undefined {
 }
 
 function isDispatchOwnerAlive(ownerId: string): boolean {
-  const pid = Number(/^(\d+):/.exec(ownerId)?.[1]);
+  // 兼容此前已落库的 "<pid>:<instance>"。
+  const pid = Number(/^(?:pid:)?(\d+):/.exec(ownerId)?.[1]);
   if (!Number.isInteger(pid) || pid < 1 || pid > 0x7fffffff) return false;
   if (pid === process.pid) return localDispatchOwners.has(ownerId);
   try {
@@ -78,6 +88,7 @@ async function hasUndelivered(host: AntigravityHost, id: string): Promise<boolea
 
 export type MailboxSafetyOptions = {
   now?: () => number;
+  isOwnerAlive?: (ownerId: string) => boolean;
   maxHopCount?: number;
   maxMessagesPerMinute?: number;
   rateWindowMs?: number;
@@ -90,8 +101,9 @@ type MailboxOptions = MailboxSafetyOptions & {
 };
 
 export class MailboxService {
-  readonly #ownerId = process.pid + ":" + randomUUID();
+  readonly #ownerId = "pid:" + process.pid + ":" + randomUUID();
   readonly #locks = new Map<string, DispatchLock>();
+  readonly #nonIdleBarriers = new Map<string, NonIdleBarrier>();
   readonly #listeners = new Set<EnvelopeListener>();
 
   constructor(
@@ -106,8 +118,63 @@ export class MailboxService {
     }
   }
 
-  recoverInterruptedDispatches(): void {
-    this.database.recoverInterruptedDispatches(isDispatchOwnerAlive, this.#nowIso());
+  readonly #isOwnerAlive = (id: string) => id === this.#ownerId
+    ? !this.options.signal.aborted : (this.options.isOwnerAlive ?? isDispatchOwnerAlive)(id);
+
+  recoverInterruptedDispatches(conversationId?: string): void {
+    this.database.recoverInterruptedDispatches(this.#isOwnerAlive, this.#nowIso(), conversationId);
+  }
+
+  async markTargetNonIdle(id: string): Promise<Routing | undefined> {
+    const barrier: NonIdleBarrier = {
+      anchoring: true, anchorUpdateTime: NaN, lastRunState: null, seenRunningAfterBarrier: false,
+      nextProbe: 0, observedProbe: 0,
+    };
+    // 先关闭门禁，再取 LS 锚点，防止读取期间仍从另一条路径派发。
+    this.#nonIdleBarriers.set(id, barrier);
+    try {
+      const target = await this.directory.getConversationRouting(id, this.options.signal);
+      if (target) {
+        barrier.anchorUpdateTime = Date.parse(target.updateTime ?? "");
+        barrier.lastRunState = target.runState;
+      }
+      return target;
+    } finally {
+      barrier.anchoring = false;
+    }
+  }
+
+  clearNonIdleBarrier(id: string): void {
+    this.#nonIdleBarriers.delete(id);
+  }
+
+  hasNonIdleBarrier(id: string): boolean {
+    return this.#nonIdleBarriers.has(id);
+  }
+
+  async checkTargetAvailability(id: string, signal = this.options.signal) {
+    const barrier = this.#nonIdleBarriers.get(id);
+    const probe = barrier && !barrier.anchoring ? ++barrier.nextProbe : 0;
+    const target = await this.directory.getConversationRouting(id, signal);
+    signal.throwIfAborted();
+    if (!target) return;
+    // 旧代次或比已采纳的探测更早发起的请求，不能给新屏障提供推进证据。
+    if (barrier && barrier === this.#nonIdleBarriers.get(id) && probe > barrier.observedProbe) {
+      barrier.observedProbe = probe;
+      const updated = Date.parse(target.updateTime ?? "");
+      const timeAdvanced = updated > barrier.anchorUpdateTime;
+      if (!Number.isFinite(barrier.anchorUpdateTime)) barrier.anchorUpdateTime = updated;
+      if (target.runState === RUNNING && barrier.lastRunState !== null && barrier.lastRunState !== RUNNING) {
+        barrier.seenRunningAfterBarrier = true;
+      }
+      if (target.runState !== null) barrier.lastRunState = target.runState;
+      if (target.runState === IDLE && (timeAdvanced || barrier.seenRunningAfterBarrier)) this.clearNonIdleBarrier(id);
+    }
+    return { ...target, idle: this.#isTargetIdle(id, target.runState) };
+  }
+
+  #isTargetIdle(id: string, runState: Target["runState"]): boolean {
+    return runState === IDLE && !this.hasNonIdleBarrier(id);
   }
 
   onEnvelopeEvent(listener: EnvelopeListener): () => void {
@@ -145,7 +212,7 @@ export class MailboxService {
     const target = await this.#resolve(input.to);
     const { id, runState } = target;
     const { signal } = this.options;
-    if (runState !== RUNNING && !await hasTranscriptStart(this.host.appDataDir, id, signal)) {
+    if (runState !== RUNNING && !await hasInitializedTurnPrefix(this.host.appDataDir, id, { signal })) {
       throw new DomainError("UNINITIALIZED_CONVERSATION", "目标是 0 轮未初始化空会话，无法跨会话唤醒");
     }
     signal.throwIfAborted();
@@ -158,36 +225,40 @@ export class MailboxService {
     this.#locks.set(id, lock);
     try {
       // 寻址期间另一请求可能已完成投递；取得本目标锁后重新确认 LS。
-      const current = await this.#resolve(id);
-      const hostBusy = current.runState !== IDLE || await hasUndelivered(this.host, id);
+      const current = await this.checkTargetAvailability(id);
+      if (!current) throw new DomainError("NOT_FOUND", "未找到 Conversation");
+      const hostBusy = !current.idle || await hasUndelivered(this.host, id);
       signal.throwIfAborted();
-      return await this.#accept(input, current, hostBusy, lock);
+      return await this.#accept(input, { ...current, id }, hostBusy, lock);
     } finally {
       this.#locks.delete(id);
     }
   }
 
-  async drainTarget(conversationId: string, canDispatch = () => true): Promise<void> {
+  async drainTarget(conversationId: string): Promise<void> {
     const id = conversationId.toLowerCase();
     const { signal } = this.options;
     if (signal.aborted || !UUID.test(id) || this.#locks.has(id)) return;
     const head = this.database.getNextQueuedEnvelope(id);
-    if (!head) return;
+    if (!head) {
+      this.recoverInterruptedDispatches(id);
+      return;
+    }
     const lock: DispatchLock = {};
     this.#locks.set(id, lock);
     try {
-      const target = await this.directory.getConversationRouting(id, signal);
+      const target = await this.checkTargetAvailability(id, signal);
       signal.throwIfAborted();
       if (!target) {
         for (const envelope of this.database.failQueuedEnvelopesForTarget(id, this.#nowIso())) this.#emit({ type: "failed", envelope });
         return;
       }
-      if (target.runState !== IDLE || await hasUndelivered(this.host, id)
-        || !await hasTranscriptStart(this.host.appDataDir, id, signal)) return;
+      if (!target.idle || await hasUndelivered(this.host, id)
+        || !await hasInitializedTurnPrefix(this.host.appDataDir, id, { signal })) return;
       signal.throwIfAborted();
-      if (!canDispatch()) return;
+      if (!this.#isTargetIdle(id, target.runState)) return;
       // 若检查期间队首已变，不沿用此轮空闲信号给另一封信。
-      const next = this.database.claimNextQueuedEnvelope(id, this.#ownerId, this.#nowIso(), head.messageId);
+      const next = this.database.claimNextQueuedEnvelope(id, this.#ownerId, this.#nowIso(), head.messageId, this.#isOwnerAlive);
       if (next) await this.#dispatch(lock, next);
     } finally {
       this.#locks.delete(id);
@@ -236,7 +307,7 @@ export class MailboxService {
 
     const { envelope, position, claimed, replaced, replacedEnvelopes } = this.database.withWriteLock(() => {
       const queuedCount = this.database.countQueuedEnvelopes(id);
-      const busy = hostBusy || queuedCount > 0;
+      const busy = hostBusy || !this.#isTargetIdle(id, runState) || queuedCount > 0;
       if (busy && ifBusy === "reject") {
         throw new DomainError("TARGET_BUSY", "目标 Conversation 正忙或已有待发信封", undefined, {
           targetRunState: runState, queuedCount,

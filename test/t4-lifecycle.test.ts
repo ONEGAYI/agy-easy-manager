@@ -431,6 +431,56 @@ test("宿主删除中途断连时，调用前已有持久化删除意图，未�
   });
 });
 
+for (const releaseAfterMs of [200, undefined]) {
+  test(releaseAfterMs
+    ? "宿主删除后短暂争锁：终态审计重试成功，删除不重放"
+    : "宿主删除后争锁超时：MCP 返回实际结果和可追溯的意图审计 ID", async (t) => {
+    const warnings: string[] = [];
+    const { fixture, call } = await setup(t, { logger: (line) => warnings.push(line) });
+    seedTargets(fixture);
+    fixture.deleteFailureIds.add(FIRST);
+    const conversations = [FIRST, SECOND];
+    const { confirmToken } = await call("delete_conversation", { conversations });
+    const lock = new DatabaseSync(join(fixture.pluginDataDir, "gateway.sqlite"));
+    const original = fixture.host.callConversationService;
+    let release: NodeJS.Timeout | undefined;
+    fixture.host.callConversationService = async <TReq, TRes>(method: string, body: TReq, signal?: AbortSignal) => {
+      const response = await original<TReq, TRes>(method, body, signal);
+      if (method === "DeleteConversation" && (body as { conversationId?: string }).conversationId === SECOND) {
+        lock.exec("BEGIN IMMEDIATE");
+        if (releaseAfterMs) release = setTimeout(() => lock.exec("COMMIT"), releaseAfterMs);
+      }
+      return response;
+    };
+    try {
+      const result = await call("delete_conversation", { conversations, confirmToken });
+      const detail = { deletedIds: [SECOND], failed: [{ id: FIRST, error: "删除 Conversation 失败（HTTP 503）" }] };
+      assert.deepEqual(result, { ...detail, dryRun: false, ...(!releaseAfterMs && { auditPendingId: 1 }) });
+      assert.deepEqual(fixture.conversationCalls.filter(({ method }) => method === "DeleteConversation").map(({ body }) => body),
+        [{ conversationId: FIRST }, { conversationId: SECOND }]);
+      readSqlite(fixture.pluginDataDir, (db) => {
+        const audits = db.prepare("SELECT id, detail_json FROM audit_logs ORDER BY id").all()
+          .map(({ id, detail_json }) => ({ id, ...JSON.parse(String(detail_json)) }));
+        assert.deepEqual(audits[0], { id: 1, phase: "intent", status: "in_progress" });
+        if (releaseAfterMs) {
+          assert.equal(audits.length, 2);
+          assert.deepEqual(audits[1], { id: 2, phase: "result", intentAuditId: 1, ...detail, outcomes: [
+            { ...detail.failed[0], status: "failed" }, { id: SECOND, status: "deleted" },
+          ] });
+        } else {
+          assert.equal(audits.length, 1);
+          assert.equal(audits[0].id, result.auditPendingId);
+          assert.ok(warnings.some((line) => /audit.*1/i.test(line)));
+          assertNoCsrf(warnings.join("\n"));
+        }
+      });
+    } finally {
+      clearTimeout(release);
+      lock.close();
+    }
+  });
+}
+
 test("T4 MCP 三工具 description 与参数短注逐字匹配文案契约", async (t) => {
   const { client } = await setup(t);
   const { tools } = await client.listTools();

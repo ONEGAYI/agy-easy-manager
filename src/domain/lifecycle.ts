@@ -12,8 +12,10 @@ import {
 } from "./lifecycle-contract.js";
 import { readCompactTranscriptLines } from "./message-view.js";
 
-type LifecycleOptions = { signal?: AbortSignal; now?: () => number };
-type LifecycleState = Pick<GatewayDatabase, "createDryRunToken" | "assertDryRunTokenUsable" | "consumeDryRunToken" | "appendAuditLog">;
+type LifecycleOptions = { signal?: AbortSignal; now?: () => number; onAuditError?: (intentAuditId: number, error: unknown) => void };
+type LifecycleState = Pick<GatewayDatabase,
+  "createDryRunToken" | "assertDryRunTokenUsable" | "consumeDryRunToken" | "appendAuditLog" | "withWriteLockRetry">;
+const AUDIT_WRITE_RETRY = { timeoutMs: 3_000, retryDelayMs: 25 };
 
 const sha256 = (value: string) => createHash("sha256").update(value, "utf8").digest("hex");
 const timestamp = (time: number) => new Date(time).toISOString();
@@ -153,9 +155,17 @@ export class ConversationLifecycle {
       }
     }
     const detail = { deletedIds, ...(failed.length > 0 && { failed }) };
-    this.database.appendAuditLog({
-      action: "delete_conversation", targetIds, detail: { phase: "result", intentAuditId, ...detail, outcomes },
-    });
+    try {
+      // 令牌与意图审计已经一起落库；这里只争取终态写锁，不重放宿主删除。
+      await this.database.withWriteLockRetry(() => {
+        this.database.appendAuditLog({
+          action: "delete_conversation", targetIds, detail: { phase: "result", intentAuditId, ...detail, outcomes },
+        });
+      }, AUDIT_WRITE_RETRY);
+    } catch (error) {
+      this.options.onAuditError?.(intentAuditId, error);
+      return { dryRun: false, ...detail, auditPendingId: intentAuditId };
+    }
     return { dryRun: false, ...detail };
   }
 

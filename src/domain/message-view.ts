@@ -3,7 +3,7 @@ import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { renderNextStep } from "../copy/agent-copy.js";
-import type { Redactor } from "../security/redaction.js";
+import { redactUnparsedLine, serializeRedactedJson, type Redactor } from "../security/redaction.js";
 import type { Directory } from "./directory.js";
 import { DomainError } from "./errors.js";
 import { createTextFilter, createTextMatcher } from "./search.js";
@@ -16,6 +16,7 @@ const FULL = "transcript_full.jsonl";
 const PREVIEW_CHARS = 160;
 const MAX_TRANSCRIPT_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_TRANSCRIPT_LINE_BYTES = 2 * 1024 * 1024;
+const INITIALIZED_PREFIX = { maxBytes: MAX_TRANSCRIPT_LINE_BYTES, maxLines: 128 };
 const REGEX_BATCH_CHARS = 512 * 1024;
 const REGEX_BATCH_TURNS = 512;
 
@@ -71,14 +72,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function parseStep(line: string) {
-  let row: unknown;
+function parseJsonLine(line: string): unknown {
   try {
-    row = JSON.parse(line);
+    return JSON.parse(line) as unknown;
   } catch {
     // 宿主仍在追加转录时，末行可能尚未写完。
     return;
   }
+}
+
+function parseStep(row: unknown) {
   if (!isRecord(row)) return;
   const { step_index: stepIndex, type } = row;
   if (typeof stepIndex === "number" && Number.isSafeInteger(stepIndex) && stepIndex >= 0 && typeof type === "string" && type) {
@@ -99,7 +102,7 @@ async function* parseTurns(lines: Iterable<string> | AsyncIterable<string>): Asy
   let turnIndex = 0;
   let current: TranscriptTurn | undefined;
   for await (const line of lines) {
-    const step = parseStep(line);
+    const step = parseStep(parseJsonLine(line));
     if (!step) continue;
     const { stepIndex, type, row } = step;
     const at = stringOrNull(row.created_at);
@@ -162,7 +165,9 @@ function logsDirectory(appDataDir: string, conversationId: string) {
   return join(appDataDir, "brain", conversationId, ".system_generated", "logs");
 }
 
-async function* readLines(dir: string, file: typeof COMPACT | typeof FULL, signal?: AbortSignal) {
+async function* readLines(
+  dir: string, file: typeof COMPACT | typeof FULL, signal?: AbortSignal, prefix?: { maxBytes: number; maxLines: number },
+) {
   const path = join(dir, file);
   const fileLimit = () => new DomainError("TRANSCRIPT_LIMIT_EXCEEDED", `转录文件 ${file} 超过 64 MiB 上限`);
   const lineLimit = () => new DomainError("TRANSCRIPT_LIMIT_EXCEEDED", `转录文件 ${file} 单行超过 2 MiB 上限`);
@@ -171,9 +176,10 @@ async function* readLines(dir: string, file: typeof COMPACT | typeof FULL, signa
     const info = await stat(path);
     signal?.throwIfAborted();
     if (!info.isFile()) throw new DomainError("INVALID_ARGUMENT", `转录路径不是普通文件：${file}`);
-    if (info.size > MAX_TRANSCRIPT_FILE_BYTES) throw fileLimit();
-    const stream = createReadStream(path, { signal });
+    if (!prefix && info.size > MAX_TRANSCRIPT_FILE_BYTES) throw fileLimit();
+    const stream = createReadStream(path, { signal, ...(prefix && { end: prefix.maxBytes - 1 }) });
     let totalBytes = 0;
+    let lines = 0;
     let parts: Buffer[] = [];
     let lineBytes = 0;
     try {
@@ -181,8 +187,9 @@ async function* readLines(dir: string, file: typeof COMPACT | typeof FULL, signa
         signal?.throwIfAborted();
         totalBytes += chunk.length;
         // 也限制打开以后仍在追加的文件。
-        if (totalBytes > MAX_TRANSCRIPT_FILE_BYTES) throw fileLimit();
+        if (!prefix && totalBytes > MAX_TRANSCRIPT_FILE_BYTES) throw fileLimit();
         for (let start = 0; start < chunk.length;) {
+          signal?.throwIfAborted();
           const newline = chunk.indexOf(0x0a, start);
           const end = newline === -1 ? chunk.length : newline;
           lineBytes += end - start;
@@ -191,12 +198,16 @@ async function* readLines(dir: string, file: typeof COMPACT | typeof FULL, signa
           if (newline === -1) break;
           const line = parts.length === 1 ? parts[0] : Buffer.concat(parts, lineBytes);
           yield line.toString("utf8", 0, line.at(-1) === 0x0d ? line.length - 1 : line.length);
+          if (prefix && ++lines >= prefix.maxLines) return;
           parts = [];
           lineBytes = 0;
           start = end + 1;
         }
       }
-      if (lineBytes) yield Buffer.concat(parts, lineBytes).toString("utf8");
+      signal?.throwIfAborted();
+      if (lineBytes && (!prefix || totalBytes < prefix.maxBytes || info.size <= totalBytes)) {
+        yield Buffer.concat(parts, lineBytes).toString("utf8");
+      }
     } finally {
       stream.destroy();
     }
@@ -226,11 +237,13 @@ export function readTranscriptTurns(appDataDir: string, conversationId: string, 
   return collectTurns(iterateTranscriptTurns(appDataDir, conversationId, signal));
 }
 
-export async function hasTranscriptStart(appDataDir: string, conversationId: string, signal: AbortSignal): Promise<boolean> {
+export async function hasInitializedTurnPrefix(
+  appDataDir: string, conversationId: string, { signal }: { signal?: AbortSignal } = {},
+): Promise<boolean> {
   const dir = logsDirectory(appDataDir, conversationId);
   for (const file of [COMPACT, FULL] as const) {
-    for await (const line of readLines(dir, file, signal)) {
-      const step = parseStep(line);
+    for await (const line of readLines(dir, file, signal, INITIALIZED_PREFIX)) {
+      const step = parseStep(parseJsonLine(line));
       if (step && turnInputKind(step)) return true;
     }
   }
@@ -296,37 +309,48 @@ type ViewSource = {
   appDataDir: string;
   redactText: Redactor["text"];
   signal?: AbortSignal;
+  workerOwner?: AbortSignal;
 };
 
 async function readStep(
   dir: string, stepIndex: number, offset: number, limit: number, redactText: Redactor["text"], signal?: AbortSignal,
 ) {
   let hasSteps = false;
+  let malformed: { line: string; sourceFile: typeof FULL | typeof COMPACT } | undefined;
+  const page = (text: string, sourceFile: typeof FULL | typeof COMPACT) => {
+    const { content, totalChars } = sliceStep(text, offset, limit);
+    const nextOffset = offset + limit;
+    const hasMore = nextOffset < totalChars;
+    return { stepIndex, sourceFile, totalChars, offset, limit, content, hasMore,
+      ...(hasMore && { nextOffset, nextStep: renderNextStep("read_conversation_messages_step_remaining", { nextOffset }) }),
+    };
+  };
   for (const sourceFile of [FULL, COMPACT] as const) {
     for await (const line of readLines(dir, sourceFile, signal)) {
-      const step = parseStep(line);
+      const row = parseJsonLine(line);
+      const step = parseStep(row);
+      // 异常行只有在开头已写下完整步号时才可定位，且优先使用另一份投影中的合法记录。
+      if (!malformed && row === undefined && Number(/^\s*\{\s*"step_index"\s*:\s*(\d+)\s*,/.exec(line)?.[1]) === stepIndex) {
+        malformed = { line, sourceFile };
+      }
       if (!step) continue;
       hasSteps = true;
       if (step.stepIndex !== stepIndex) continue;
-      // 在计算长度和切片之前处理整行，分页无法拼回凭证。
-      const { content, totalChars } = sliceStep(redactText(line), offset, limit);
-      const nextOffset = offset + limit;
-      const hasMore = nextOffset < totalChars;
-      return { stepIndex, sourceFile, totalChars, offset, limit, content, hasMore,
-        ...(hasMore && { nextOffset, nextStep: renderNextStep("read_conversation_messages_step_remaining", { nextOffset }) }),
-      };
+      // 先遮蔽解码后的键和值，再序列化和分页，避免转义字符绕过凭证匹配。
+      return page(redactText(serializeRedactedJson(step.row, redactText)), sourceFile);
     }
   }
+  if (malformed) return page(redactUnparsedLine(malformed.line, redactText), malformed.sourceFile);
   throw hasSteps ? new DomainError("NOT_FOUND", "未找到所请求的转录步骤") : noTranscript();
 }
 
 export async function readMessageView(params: MessageViewInput, source: ViewSource): Promise<MessageView> {
-  const { directory, appDataDir, redactText, signal } = source;
+  const { directory, appDataDir, redactText, signal, workerOwner } = source;
   const { conversation, mode = "outline", query, matchMode, turnRange, tail = 5, maxChars = 12_000,
     stepIndex, offset = 0, limit = 4_000 } = params;
-  const regex = mode === "turns" && query !== undefined && matchMode === "regex" ? createTextFilter(query, "regex") : undefined;
+  const regex = mode === "turns" && query !== undefined && matchMode === "regex" ? createTextFilter(query, "regex", workerOwner) : undefined;
   const substring = mode === "turns" && query !== undefined && !regex ? createTextMatcher(query) : undefined;
-  const { id: conversationId, projectId, workspacePaths } = await directory.resolveConversation(conversation);
+  const { id: conversationId, projectId, workspacePaths } = await directory.resolveConversation(conversation, signal);
   const target = { conversationId, projectId };
   if (mode === "step") {
     if (stepIndex === undefined) throw new DomainError("INVALID_ARGUMENT", "参数无效");

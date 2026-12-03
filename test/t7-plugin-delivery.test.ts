@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { exec, execFile, execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import fs, {
+  copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+} from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative } from "node:path";
@@ -104,16 +106,38 @@ function schemaDescriptions(value: unknown, path = ""): Array<[string, unknown]>
     key === "description" ? [[path, item]] : schemaDescriptions(item, path ? path + "." + key : key));
 }
 
-test("安装 CLI 在临时目录生成可脱离仓库运行的完整插件", { timeout: 40_000 }, async (t) => {
+test("两个真实 CLI 并发隔离构建同一目标，最终插件可独立运行且无构建或锁残留", { timeout: 60_000 }, async (t) => {
   const scratch = scratchDirectory(t);
+  const source = join(scratch, "source");
   const targetDir = join(scratch, "plugins", "AGY 插件");
   const configPath = join(scratch, "config.json");
+  mkdirSync(join(source, "scripts"), { recursive: true });
+  cpSync(join(repoRoot, "src"), join(source, "src"), { recursive: true });
+  for (const path of ["package.json", "package-lock.json", "tsconfig.json", "tsconfig.build.json", "scripts/install-plugin.mjs"]) {
+    copyFileSync(join(repoRoot, path), join(source, path));
+  }
+  symlinkSync(join(repoRoot, "node_modules"), join(source, "node_modules"), "junction");
+  // 共享 dist 故意只有哨兵：安装必须既不依赖也不修改它。
+  mkdirSync(join(source, "dist"));
+  const sentinel = join(source, "dist", "keep.txt");
+  writeFileSync(sentinel, "共享 dist 保持原样");
   writeFileSync(configPath, '{"unrelated":true}\n');
-  const output = execFileSync(process.execPath, [join(repoRoot, "scripts", "install-plugin.mjs"), "--target", targetDir], {
-    cwd: scratch, encoding: "utf8", windowsHide: true, timeout: 20_000,
-  });
-  assert.match(output, /sidecars\.agy-easy-manager\/gateway/);
-  assert.ok(output.includes(targetDir));
+  const install = (target: string, ...args: string[]) =>
+    promisify(execFile)(process.execPath, [join(source, "scripts", "install-plugin.mjs"), "--target", target, ...args], {
+      cwd: scratch, encoding: "utf8", windowsHide: true, timeout: 40_000,
+    });
+  await assert.rejects(install(targetDir, "--skip-build"), { code: 1, stderr: /dist.*cli\.js/ });
+  const outputs = await Promise.allSettled([install(targetDir), install(targetDir + "/../AGY 插件")]);
+  for (const result of outputs) {
+    if (result.status === "rejected") throw result.reason;
+    const { stdout } = result.value;
+    assert.match(stdout, /sidecars\.agy-easy-manager\/gateway/);
+    assert.ok(stdout.includes(targetDir));
+  }
+  assert.deepEqual(readdirSync(join(source, "dist")), ["keep.txt"]);
+  assert.equal(readFileSync(sentinel, "utf8"), "共享 dist 保持原样");
+  assert.deepEqual(readdirSync(dirname(targetDir)), ["AGY 插件"]);
+  assert.deepEqual(readdirSync(scratch).sort(), ["config.json", "plugins", "source"]);
   assert.equal(readFileSync(configPath, "utf8"), '{"unrelated":true}\n');
   assertRuntime(targetDir);
   assertManifests(targetDir);
@@ -425,8 +449,8 @@ test("烟测 CLI 连接已安装插件的托管握手，跨 Project 派发、读
     { type: "USER_INPUT", source: "USER_EXPLICIT", content: "初始化" },
     { type: "PLANNER_RESPONSE", source: "MODEL", content: "AGY_SMOKE_READY" },
   ];
-  const transcript = (id: string, rows: Record<string, unknown>[]) => fixture.writeTranscript(id,
-    rows.map((row, step_index) => JSON.stringify({ ...row, step_index })).join("\n"));
+  const asJsonl = (rows: Record<string, unknown>[]) => rows.map((row, step_index) => JSON.stringify({ ...row, step_index })).join("\n");
+  const transcript = (id: string, rows: Record<string, unknown>[]) => fixture.writeTranscript(id, asJsonl(rows));
   fixture.host.callConversationService = async <TReq, TRes>(method: string, body: TReq, signal?: AbortSignal) => {
     const result = await original<TReq, TRes>(method, body, signal);
     if (method === "CreateConversation") {
@@ -437,16 +461,27 @@ test("烟测 CLI 连接已安装插件的托管握手，跨 Project 派发、读
     }
     return result;
   };
+  let corruptStep = false;
+  const markers: string[] = [];
   fixture.beforeDelivery = ({ recipientId, content }) => {
-    transcript(recipientId, [...startRows, { type: "SYSTEM_MESSAGE", source: "SYSTEM", content },
-      { type: "PLANNER_RESPONSE", source: "MODEL", content: "AGY_SMOKE_WAKE_OK🙂" }]);
+    const wakeMarker = /AGY_SMOKE_WAKE_OK(?:_[a-z0-9-]+)?/.exec(content)?.[0];
+    assert.ok(wakeMarker);
+    markers.push(wakeMarker);
+    const rows = [...startRows, { type: "SYSTEM_MESSAGE", source: "SYSTEM", content },
+      { type: "PLANNER_RESPONSE", source: "MODEL", content: wakeMarker + "🙂" }];
+    const compact = transcript(recipientId, rows);
+    if (corruptStep) {
+      rows.at(-1)!.content = markers[0] + "🙂"; // 步号、类型均正确，只有正文属于上一次唤醒。
+      writeFileSync(join(dirname(compact), "transcript_full.jsonl"), asJsonl(rows));
+    }
   };
   gateway = await startGateway({ host: fixture.host, pluginDataDir: fixture.pluginDataDir, csrfToken: FAKE_CSRF_TOKEN });
   const env = { ...process.env };
   for (const name of ["ANTIGRAVITY_LS_ADDRESS", "ANTIGRAVITY_CSRF_TOKEN", "ANTIGRAVITY_AGENTAPI_EXE", "PLUGIN_DATA"]) delete env[name];
-  const { stdout, stderr } = await promisify(execFile)(process.execPath, [SMOKE_SCRIPT,
+  const run = () => promisify(execFile)(process.execPath, [SMOKE_SCRIPT,
     "--plugin-dir", directory, "--plugin-data", fixture.pluginDataDir, "--project-a", SMOKE_A, "--project-b", SMOKE_B,
   ], { cwd: directory, env, encoding: "utf8", windowsHide: true, timeout: 20_000 });
+  const { stdout, stderr } = await run();
   assert.match(stdout, /跨项目/);
   assert.match(stdout, /L2 分片/);
   assert.match(stdout, /两阶段删除/);
@@ -460,6 +495,14 @@ test("烟测 CLI 连接已安装插件的托管握手，跨 Project 派发、读
   assert.deepEqual([fixture.deliveries[0].recipientId, fixture.deliveries[0].projectId], [created[1], SMOKE_B]);
   assert.ok(fixture.deliveries[0].content.includes("fromConversationId: " + created[0]));
   assert.deepEqual(fixture.conversations.map(({ id }) => id), [SEED_A, SEED_B]);
+
+  await t.test("L2 步号正确却返回上一轮正文时，命令报错并清理本次会话", async () => {
+    corruptStep = true;
+    await assert.rejects(run(), { code: 1, stderr: /L2 step.*预期.*标记/ });
+    assert.equal(markers.length, 2);
+    assert.notEqual(markers[0], markers[1]);
+    assert.deepEqual(fixture.conversations.map(({ id }) => id), [SEED_A, SEED_B]);
+  });
 });
 
 type SmokeArgs = Record<string, unknown>;

@@ -21,6 +21,18 @@ export type HttpRoute = {
 
 export const MAX_BODY_BYTES = 64 * 1024;
 
+export function responseLifetime(response: ServerResponse, shutdown: AbortSignal) {
+  const requestAbort = new AbortController();
+  // IncomingMessage 的 close 也会在正常读完请求体时触发，不代表客户端已离开。
+  const close = () => { if (!response.writableEnded) requestAbort.abort(); };
+  response.once("close", close);
+  if (response.destroyed) close();
+  return {
+    signal: AbortSignal.any([shutdown, requestAbort.signal]),
+    dispose: () => response.off("close", close),
+  };
+}
+
 export function hasBody(request: IncomingMessage): boolean {
   const headers = request.headersDistinct;
   return headers["transfer-encoding"] !== undefined || headers["content-length"]?.some((length) => length !== "0") === true;

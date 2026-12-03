@@ -18,7 +18,7 @@ const GUI_LABEL = new RegExp(
   + UUID_SOURCE + ')|<(' + UUID_SOURCE + ')>|"(' + UUID_SOURCE + ')")[ \\t]*(?:,[ \\t]*Title:[^\\r\\n]*)?$', "i",
 );
 const GUI_MENTION = new RegExp("^@\\[conversation\\][ \\t]+(?:[^\\r\\n]*[ \\t]+)?\\((" + UUID_SOURCE + ")\\)$", "i");
-const MULTIPLE_GUI_IDS = new RegExp("^@\\[conversation\\][ \\t]+" + UUID_SOURCE + "(?:[ \\t]+" + UUID_SOURCE + ")+$", "i");
+const CONVERSATION_IDS = new RegExp(UUID_SOURCE, "gi");
 const hostPage = z.object({
   conversations: z.array(hostConversation).max(LS_PAGE_SIZE).default([]),
   nextPageToken: z.string().optional(),
@@ -35,12 +35,13 @@ const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 
 function lookupKey(identifier: string) {
   const trimmed = identifier.trim();
+  const ids = trimmed.matchAll(CONVERSATION_IDS);
+  if (!ids.next().done && !ids.next().done) {
+    throw new DomainError("INVALID_ARGUMENT", "请传入一个明确的 Conversation ID");
+  }
   const value = trimmed.toLowerCase();
   const label = GUI_LABEL.exec(trimmed);
   const referenceId = (label?.[1] ?? label?.[2] ?? label?.[3] ?? GUI_MENTION.exec(trimmed)?.[1])?.toLowerCase();
-  if (!referenceId && MULTIPLE_GUI_IDS.test(trimmed)) {
-    throw new DomainError("INVALID_ARGUMENT", "请传入一个明确的 Conversation ID");
-  }
   return { value, referenceId, id: referenceId ?? (UUID.test(value) ? value : undefined) };
 }
 
@@ -82,29 +83,29 @@ export class Directory {
     }
   }
 
-  async listProjects({ query, matchMode }: ProjectFilters = {}): Promise<ProjectSummary[]> {
-    const filter = query === undefined ? undefined : createTextFilter(query, matchMode);
-    const projects = await this.#projectEntries(this.#aliases(), false);
+  async listProjects({ query, matchMode }: ProjectFilters = {}, signal = this.options.signal): Promise<ProjectSummary[]> {
+    const filter = query === undefined ? undefined : createTextFilter(query, matchMode, this.options.signal);
+    const projects = await this.#projectEntries(this.#aliases(), false, signal);
     const summaries = await this.#describeProjects(projects);
     return filter ? filter(summaries, (item) => [item.projectId, item.defaultName, ...item.aliases, ...item.workspacePaths],
-      this.options.signal) : summaries;
+      signal) : summaries;
   }
 
   async resolveProject(identifier: string): Promise<string> {
     return this.#resolveProject(identifier, this.#aliases(), false);
   }
 
-  async listConversations(filters: ConversationFilters = {}): Promise<ConversationListing> {
+  async listConversations(filters: ConversationFilters = {}, signal = this.options.signal): Promise<ConversationListing> {
     const { project, query, matchMode, tags, includeArchived = false, runState, pageSize = 20, pageToken } = filters;
-    const filter = query === undefined ? undefined : createTextFilter(query, matchMode);
+    const filter = query === undefined ? undefined : createTextFilter(query, matchMode, this.options.signal);
     const key = query === undefined || matchMode === "regex" ? undefined : lookupKey(query);
     const aliases = this.#aliases();
-    const projectId = project === undefined ? undefined : await this.#resolveProject(project, aliases, includeArchived);
-    const exact = key?.id ? await this.#getById(key.id) : undefined;
+    const projectId = project === undefined ? undefined : await this.#resolveProject(project, aliases, includeArchived, signal);
+    const exact = key?.id ? await this.#getById(key.id, signal) : undefined;
     if (!exact && key?.referenceId) throw new DomainError("NOT_FOUND", "未找到 Conversation");
     const rows = key?.id ? (exact ? [exact] : []) : await this.#listFromHost({
       includeArchived, tags, ...(projectId !== OUTSIDE_PROJECT && { projectId }),
-    });
+    }, signal);
     let matches = rows.filter((item) =>
       (projectId === undefined || projectOf(item) === projectId)
       && (includeArchived || !item.annotations?.archived)
@@ -113,7 +114,7 @@ export class Directory {
     if (!exact && filter) {
       const addressed = key?.value ? await this.#matchConversation(matches, key.value, aliases) : undefined;
       matches = addressed && key && hasPrefix(addressed.id.toLowerCase(), key.value) ? [addressed] : await filter(matches, (item) =>
-        matchMode === "regex" ? [...conversationText(item), item.id] : conversationText(item), this.options.signal);
+        matchMode === "regex" ? [...conversationText(item), item.id] : conversationText(item), signal);
     }
     // 按不可变 ID 做 keyset 分页，不依赖 LS 行序或上一页锚点仍存在。
     const cursor = pageToken?.slice(CURSOR_PREFIX.length);
@@ -126,24 +127,25 @@ export class Directory {
     };
   }
 
-  async resolveConversation(identifier: string): Promise<ConversationSummary> {
+  async resolveConversation(identifier: string, signal = this.options.signal): Promise<ConversationSummary> {
     const key = lookupKey(identifier);
     if (!key.value) throw new DomainError("INVALID_ARGUMENT", "Conversation 标识不能为空");
     const aliases = this.#aliases();
-    const addressed = key.id ? await this.#getById(key.id) : await this.#matchConversation(
-      await this.#listFromHost({ includeArchived: true }), key.value, aliases,
+    const addressed = key.id ? await this.#getById(key.id, signal) : await this.#matchConversation(
+      await this.#listFromHost({ includeArchived: true }, signal), key.value, aliases,
     );
     if (!addressed) throw new DomainError("NOT_FOUND", "未找到 Conversation");
     const [summary] = await this.#summarizeConversations([addressed], aliases);
+    signal?.throwIfAborted();
     return summary;
   }
 
   async getConversationRouting(id: string, signal = this.options.signal): Promise<
-    Pick<ConversationSummary, "projectId" | "runState"> | undefined
+    Pick<ConversationSummary, "projectId" | "runState" | "updateTime"> | undefined
   > {
     // 生命周期信号只需要 LS 标识和运行状态，不触发工作区的 agentapi 探测。
     const item = await this.#getById(id.toLowerCase(), signal);
-    return item && { projectId: projectOf(item), runState: item.state?.runState ?? null };
+    return item && { projectId: projectOf(item), runState: item.state?.runState ?? null, updateTime: item.state?.updateTime ?? null };
   }
 
   async summarizeConversation(conversation: HostConversation): Promise<ConversationSummary> {
@@ -182,20 +184,19 @@ export class Directory {
     return this.database.listProjectAliases();
   }
 
-  async #page(body: HostFilters & { pageSize: number; pageToken?: string }) {
-    const { signal } = this.options;
+  async #page(body: HostFilters & { pageSize: number; pageToken?: string }, signal?: AbortSignal) {
     signal?.throwIfAborted();
     const result = await this.host.callConversationService<typeof body, unknown>("ListConversations", body, signal);
     signal?.throwIfAborted();
     return hostPage.parse(result);
   }
 
-  async #listFromHost(filters: HostFilters): Promise<HostConversation[]> {
+  async #listFromHost(filters: HostFilters, signal?: AbortSignal): Promise<HostConversation[]> {
     const rows = new Map<string, HostConversation>();
     const seen = new Set<string>();
     let pageToken: string | undefined;
     for (let page = 0; page < LS_MAX_PAGES; page++) {
-      const result = await this.#page({ ...filters, pageSize: LS_PAGE_SIZE, pageToken });
+      const result = await this.#page({ ...filters, pageSize: LS_PAGE_SIZE, pageToken }, signal);
       for (const item of result.conversations) rows.set(item.id.toLowerCase(), item);
       pageToken = result.nextPageToken;
       if (!pageToken) {
@@ -224,7 +225,7 @@ export class Directory {
     }
   }
 
-  async #projectEntries(aliases: readonly ProjectAliasRecord[], includeArchived: boolean): Promise<Map<string, ProjectEntry>> {
+  async #projectEntries(aliases: readonly ProjectAliasRecord[], includeArchived: boolean, signal?: AbortSignal): Promise<Map<string, ProjectEntry>> {
     const projects = new Map<string, ProjectEntry>();
     function entryFor(projectId: string) {
       const existing = projects.get(projectId);
@@ -233,7 +234,7 @@ export class Directory {
       projects.set(projectId, entry);
       return entry;
     }
-    for (const item of await this.#listFromHost({ includeArchived })) {
+    for (const item of await this.#listFromHost({ includeArchived }, signal)) {
       if (!includeArchived && item.annotations?.archived) continue;
       const entry = entryFor(projectOf(item));
       entry.conversationCount++;
@@ -254,7 +255,9 @@ export class Directory {
     });
   }
 
-  async #resolveProject(identifier: string, aliases: ProjectAliasRecord[], includeArchived: boolean): Promise<string> {
+  async #resolveProject(
+    identifier: string, aliases: ProjectAliasRecord[], includeArchived: boolean, signal = this.options.signal,
+  ): Promise<string> {
     const value = identifier.trim();
     if (!value) throw new DomainError("INVALID_ARGUMENT", "Project 标识不能为空");
     if (value.toLowerCase() === OUTSIDE_PROJECT) return OUTSIDE_PROJECT;
@@ -262,13 +265,13 @@ export class Directory {
     if (UUID.test(id)) {
       if (aliases.some((row) => normalizeProjectId(row.projectId) === id)) return id;
       // 真实 UUID 可定位只有已归档会话的项目，不需要探测其他项目工作区。
-      const { conversations } = await this.#page({ projectId: id, includeArchived: true, pageSize: 1 });
+      const { conversations } = await this.#page({ projectId: id, includeArchived: true, pageSize: 1 }, signal);
       if (conversations.some((item) => projectOf(item) === id)) return id;
     }
     const alias = aliases.find((row) => row.alias === value);
     if (alias) return normalizeProjectId(alias.projectId);
 
-    const projects = await this.#projectEntries(aliases, includeArchived);
+    const projects = await this.#projectEntries(aliases, includeArchived, signal);
     if (projects.has(id)) return id;
     const candidates = (await this.#describeProjects(projects)).filter((item) =>
       item.workspacePaths.length > 0 && item.defaultName.toLowerCase() === value.toLowerCase());

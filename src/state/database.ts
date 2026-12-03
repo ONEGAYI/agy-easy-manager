@@ -287,7 +287,7 @@ export class GatewayDatabase {
   }
 
   listTargetsWithQueuedEnvelopes(): string[] {
-    return this.#db.prepare("SELECT DISTINCT to_conversation_id FROM envelopes WHERE status = 'queued'")
+    return this.#db.prepare("SELECT DISTINCT to_conversation_id FROM envelopes WHERE status IN ('queued', 'dispatching')")
       .all().map(({ to_conversation_id }) => String(to_conversation_id));
   }
 
@@ -333,8 +333,11 @@ export class GatewayDatabase {
     });
   }
 
-  claimNextQueuedEnvelope(conversationId: string, ownerId: string, claimedAt: string, expectedMessageId?: string): Envelope | undefined {
+  claimNextQueuedEnvelope(
+    conversationId: string, ownerId: string, claimedAt: string, expectedMessageId?: string, isOwnerAlive?: (id: string) => boolean,
+  ): Envelope | undefined {
     return this.#write(() => {
+      if (isOwnerAlive) this.recoverInterruptedDispatches((id) => id === ownerId || isOwnerAlive(id), claimedAt, conversationId);
       const row = this.#db.prepare(`
         UPDATE envelopes SET status = 'dispatching', dispatch_owner = ?, updated_at = ?
         WHERE message_id = (
@@ -361,17 +364,20 @@ export class GatewayDatabase {
     return this.#finishClaim(messageId, "delivery_unknown", stoppedAt);
   }
 
-  recoverInterruptedDispatches(isOwnerAlive: (ownerId: string) => boolean, recoveredAt: string): void {
+  recoverInterruptedDispatches(isOwnerAlive: (ownerId: string) => boolean, recoveredAt: string, conversationId?: string): void {
+    const filter = conversationId === undefined ? "" : " AND to_conversation_id = ?";
+    const params = conversationId === undefined ? [] : [conversationId];
     this.#write(() => {
-      const owners = this.#db.prepare("SELECT DISTINCT dispatch_owner FROM envelopes WHERE status = 'dispatching'").all();
+      const owners = this.#db.prepare("SELECT DISTINCT dispatch_owner FROM envelopes WHERE status = 'dispatching'" + filter).all(...params);
+      if (!owners.length) return;
       const recover = this.#db.prepare(`
         UPDATE envelopes SET status = 'delivery_unknown', dispatch_owner = NULL, updated_at = ?
-        WHERE status = 'dispatching' AND dispatch_owner IS ?
+        WHERE status = 'dispatching' AND dispatch_owner IS ?${filter}
         RETURNING thread_id
       `);
       for (const { dispatch_owner: ownerId } of owners) {
         if (typeof ownerId === "string" && isOwnerAlive(ownerId)) continue;
-        for (const { thread_id } of recover.all(recoveredAt, ownerId)) this.#touchThread(String(thread_id), recoveredAt);
+        for (const { thread_id } of recover.all(recoveredAt, ownerId, ...params)) this.#touchThread(String(thread_id), recoveredAt);
       }
     });
   }
@@ -469,7 +475,7 @@ export class GatewayDatabase {
         await delay(Math.min(remaining, retryDelayMs));
       }
     }
-    // 只重试取锁，不重放已经开始的握手文件操作。
+    // 只重试取锁，不重放已经开始的事务操作。
     this.#finishWriteLock(operation);
   }
 

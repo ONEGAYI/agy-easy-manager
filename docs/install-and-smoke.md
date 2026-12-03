@@ -12,7 +12,7 @@
 npm run install-plugin -- --target "./out/plugin-preview"
 ```
 
-安装目标必须不存在、为空，或已有 `name` 为 `agy-easy-manager` 的 `plugin.json`。覆盖安装先撤下旧 `sidecar.json`，再替换 `dist/` 和 `node_modules/`，校验完运行时与清单后才原子发布新的 `sidecar.json`。同一目标一次只能由一个安装进程写入；如果进程异常退出留下锁，核实父目录中的锁文件所记录的 PID 和启动时间，确认安装进程已结束后再清理该锁并重试。
+安装目标必须不存在、为空，或已有 `name` 为 `agy-easy-manager` 的 `plugin.json`。同一目标一次只允许一个进程安装，安装锁覆盖构建到发布的全过程。默认编译到本次安装的临时目录，不写仓库的 `dist/`；已有完整构建产物时可传 `--skip-build`，直接使用仓库的 `dist/`。覆盖安装先验证新产物，再撤下旧 `sidecar.json`、替换运行时与清单，校验后原子发布新的 `sidecar.json`。如果进程异常退出留下锁，核实父目录中的锁文件所记录的 PID 和启动时间，确认安装进程已结束后再清理该锁并重试。
 
 ## 手动验证真实宿主
 
@@ -24,7 +24,7 @@ npm run smoke:real-host -- --plugin-dir "<插件目录>" --plugin-data "<PLUGIN_
 
 已在宿主环境中设置 `PLUGIN_ROOT` 和 `PLUGIN_DATA` 时，可以省略这两个目录参数。没有托管握手时，脚本会从已注入 `ANTIGRAVITY_LS_ADDRESS`、`ANTIGRAVITY_CSRF_TOKEN` 和 `ANTIGRAVITY_AGENTAPI_EXE` 的宿主环境启动独立沙盒；也可以传入 `--sandbox` 强制使用临时数据目录。
 
-省略 Project 参数时，脚本优先选择两个不同的 Project。如果可用项目不足，则退回双会话验证，并明确提示这次未验证跨项目路由。脚本创建两个带各自唯一 `metadata.tags` 的 `flash_lite` 会话，从 A 派发信封唤醒 B，等到对应回执，再读完整 `outline`、定位 `turns` 的最终回复并拼接 L2 `step` 分片。最后逐一核对精确 ID、Project 和创建标签，经 Dry-Run 与确认令牌清理。
+省略 Project 参数时，脚本优先选择两个不同的 Project。如果可用项目不足，则退回双会话验证，并明确提示这次未验证跨项目路由。脚本创建两个带各自唯一 `metadata.tags` 的 `flash_lite` 会话，从 A 派发信封唤醒 B，等到对应回执，再读完整 `outline`、定位 L1 `turns` 的最终回复并拼接 L2 `step` 分片。L1 回复和 L2 完整正文都须包含本次唤醒的唯一标记。最后逐一核对精确 ID、Project 和创建标签，经 Dry-Run 与确认令牌清理。
 
 创建响应丢失时，脚本会在 10 秒内按创建标签反复核对，包括归档会话。若仍不能确认，stderr 会列出 Project、`metadata.tags` 和已知的精确 ID。按这些信息查询；只有核对到同一次烟测的会话，才手工执行 Dry-Run 和确认删除。
 

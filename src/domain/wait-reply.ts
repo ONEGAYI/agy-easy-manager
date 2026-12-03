@@ -15,8 +15,9 @@ type Waiter = {
   anchor: ReplyEnvelope;
   resolve: (result: WaitReplyResult) => void;
 };
-type TargetCheck = { controller: AbortController; done: Promise<void> };
+type TargetCheck = { controller: AbortController; done: Promise<"busy" | void> };
 type Exchange = { anchor: ReplyEnvelope; reply?: Envelope };
+type TargetRouting = ReturnType<Directory["getConversationRouting"]>;
 
 function isEffective({ status }: Envelope): boolean {
   return status !== "cancelled" && status !== "replaced";
@@ -43,15 +44,30 @@ function wasDispatchedBefore(anchor: ReplyEnvelope, reply: Envelope): boolean {
     : createdAt >= dispatchedAt && reply.hopCount > anchor.dispatchedThroughHop;
 }
 
+function matchExplicitReply(candidates: Exchange[], envelope: Envelope): Exchange | undefined {
+  if (!candidates.length) return;
+  const body = [envelope.title ?? "", envelope.content].join("\n");
+  const selectors = new Set(Array.from(body.matchAll(/\binReplyTo[ \t]*:[ \t]*([A-Za-z0-9_-]+)/gi), ([, id]) => id));
+  if (selectors.size) {
+    // 明示指向优先于正文中引用的上下文；多重指向或指向非候选均不结算。
+    if (selectors.size === 1) return candidates.find(({ anchor }) => selectors.has(anchor.messageId));
+    return;
+  }
+  if (candidates.length === 1) return candidates[0];
+  const referenced = new Set(body.match(/[A-Za-z0-9_-]+/g));
+  const matches = candidates.filter(({ anchor }) => referenced.has(anchor.messageId));
+  if (matches.length === 1) return matches[0];
+}
+
 function threadExchanges(envelopes: readonly ReplyEnvelope[]): Map<string, Exchange> {
   const requests = new Map<string, Exchange>();
   for (const envelope of envelopes) {
     if (!isEffective(envelope)) continue;
     const reverse = [...requests.values()].filter(({ anchor }) => isReverseDirection(anchor, envelope));
-    // 反向信封不是新请求。优先归给最早仍未匹配且确已派发的请求；
-    // 在旧请求消歧前，同一封回信绝不能被后来的请求认领。
+    // 反向信封不是新请求。按入库顺序判定当时的候选；不能因之后的回信而重分配旧的歧义信封。
     if (!reverse.length) requests.set(envelope.messageId, { anchor: envelope });
-    const match = reverse.find(({ anchor, reply }) => !reply && wasDispatchedBefore(anchor, envelope));
+    const candidates = reverse.filter(({ anchor, reply }) => !reply && wasDispatchedBefore(anchor, envelope));
+    const match = matchExplicitReply(candidates, envelope);
     if (match) match.reply = envelope;
   }
   return requests;
@@ -69,7 +85,6 @@ const turnKey = ({ messageId, threadId }: Pick<Envelope, "messageId" | "threadId
 export class WaitReplyCoordinator {
   readonly #waiters = new Set<Waiter>();
   readonly #pollingTargets = new Set<string>();
-  readonly #nonIdleTargets = new Set<string>();
   readonly #checks = new Map<string, TargetCheck>();
   #pollTimer?: NodeJS.Timeout;
 
@@ -77,7 +92,8 @@ export class WaitReplyCoordinator {
     private readonly host: Pick<AntigravityHost, "appDataDir">,
     private readonly directory: Pick<Directory, "getConversationRouting" | "setProjectWorkspaces">,
     private readonly database: Pick<GatewayDatabase, "getThread" | "listThreadEnvelopesForReply" | "listTargetsWithQueuedEnvelopes">,
-    private readonly mailbox: Pick<MailboxService, "drainTarget" | "onEnvelopeEvent">,
+    private readonly mailbox: Pick<MailboxService, "drainTarget" | "onEnvelopeEvent" | "markTargetNonIdle"
+      | "clearNonIdleBarrier" | "hasNonIdleBarrier" | "checkTargetAvailability">,
     private readonly options: { signal: AbortSignal; onError: (error: unknown) => void },
   ) {
     const unsubscribe = mailbox.onEnvelopeEvent(({ envelope, type }) => {
@@ -132,17 +148,17 @@ export class WaitReplyCoordinator {
 
   async handleLifecycleHook(event: LifecycleHookEvent): Promise<void> {
     const { conversationId, hookEventName, fullyIdle } = event;
-    if (hookEventName === "Stop") {
-      if (fullyIdle === false) {
-        this.#nonIdleTargets.add(conversationId);
-        this.#checks.get(conversationId)?.controller.abort();
-      } else if (fullyIdle === true) {
-        this.#nonIdleTargets.delete(conversationId);
-      }
+    if (hookEventName === "Stop" && fullyIdle === false) {
+      const anchor = this.mailbox.markTargetNonIdle(conversationId);
+      this.#checks.get(conversationId)?.controller.abort();
+      // 同一份 LS 响应用于锚定代次和关联工作区。
+      await this.#refreshWorkspaces(event, anchor);
+      return;
     }
+    if (hookEventName === "Stop" && fullyIdle === true) this.mailbox.clearNonIdleBarrier(conversationId);
     await Promise.all([
       this.#refreshWorkspaces(event),
-      hookEventName === "Stop" && !this.#nonIdleTargets.has(conversationId) ? this.#checkAndDrain(conversationId) : undefined,
+      hookEventName === "Stop" && !this.mailbox.hasNonIdleBarrier(conversationId) ? this.#checkAndDrain(conversationId) : undefined,
     ]);
   }
 
@@ -153,11 +169,11 @@ export class WaitReplyCoordinator {
     }, intervalMs).unref();
   }
 
-  async #refreshWorkspaces({ conversationId, workspacePaths }: LifecycleHookEvent): Promise<void> {
-    if (!workspacePaths?.length) return;
+  async #refreshWorkspaces({ conversationId, workspacePaths }: LifecycleHookEvent, anchor?: TargetRouting): Promise<void> {
+    if (!anchor && !workspacePaths?.length) return;
     try {
-      const routing = await this.directory.getConversationRouting(conversationId);
-      if (routing) this.directory.setProjectWorkspaces(routing.projectId, workspacePaths);
+      const routing = await (anchor ?? this.directory.getConversationRouting(conversationId));
+      if (routing && workspacePaths?.length) this.directory.setProjectWorkspaces(routing.projectId, workspacePaths);
     } catch (error) {
       this.#report(error);
     }
@@ -187,24 +203,25 @@ export class WaitReplyCoordinator {
     return false;
   }
 
-  async #checkTarget(conversationId: string): Promise<void> {
-    if (this.options.signal.aborted || this.#nonIdleTargets.has(conversationId) || !this.#hasDispatchedWaiter(conversationId)) return;
+  async #checkTarget(conversationId: string): Promise<"busy" | void> {
+    if (this.options.signal.aborted || !this.#hasDispatchedWaiter(conversationId)) return;
     const pending = this.#checks.get(conversationId);
     if (pending) {
-      await pending.done;
-      if (pending.controller.signal.aborted) await this.#checkTarget(conversationId);
-      return;
+      const status = await pending.done;
+      return pending.controller.signal.aborted ? this.#checkTarget(conversationId) : status;
     }
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, this.options.signal]);
     const done = this.#inspectTarget(conversationId, signal).finally(() => this.#checks.delete(conversationId));
     this.#checks.set(conversationId, { controller, done });
-    await done;
+    return done;
   }
 
-  async #inspectTarget(conversationId: string, signal: AbortSignal): Promise<void> {
+  async #inspectTarget(conversationId: string, signal: AbortSignal): Promise<"busy" | void> {
     try {
-      if ((await this.directory.getConversationRouting(conversationId, signal))?.runState !== "RUN_STATE_IDLE") return;
+      const target = await this.mailbox.checkTargetAvailability(conversationId, signal);
+      if (!target) return;
+      if (!target.idle) return "busy";
       signal.throwIfAborted();
       const matched = new Map<string, TranscriptTurn | null>();
       for await (const turn of iterateTranscriptTurns(this.host.appDataDir, conversationId, signal)) {
@@ -219,7 +236,9 @@ export class WaitReplyCoordinator {
         && Number.isFinite(dispatchTime(anchor)) ? matched.get(turnKey(anchor)) : undefined;
       if (![...this.#waiters].some((waiter) => uniqueReply(waiter)?.finalReply?.trim())) return;
       // 转录读取期间宿主可能已开始新的运行；交付前再确认，且期间的非空闲事件会中止本次核对。
-      if ((await this.directory.getConversationRouting(conversationId, signal))?.runState !== "RUN_STATE_IDLE") return;
+      const current = await this.mailbox.checkTargetAvailability(conversationId, signal);
+      if (!current) return;
+      if (!current.idle) return "busy";
       signal.throwIfAborted();
       for (const waiter of this.#waiters) {
         const { anchor } = waiter;
@@ -236,9 +255,11 @@ export class WaitReplyCoordinator {
   }
 
   async #checkAndDrain(conversationId: string): Promise<void> {
-    await this.#checkTarget(conversationId);
+    // 等待器已看到目标忙碌时，不让本轮第二次探测先拿走新出现的空闲窗口。
+    // 下一轮先用这个空闲窗口核对已经完成的回信，再尝试派发下一封。
+    if (await this.#checkTarget(conversationId) === "busy") return;
     try {
-      await this.mailbox.drainTarget(conversationId, () => !this.#nonIdleTargets.has(conversationId));
+      await this.mailbox.drainTarget(conversationId);
     } catch (error) {
       // 派发失败已由 MailboxService 记录；会话也可能在排队期间被删除。
       if (error instanceof DomainError && (error.code === "DISPATCH_FAILED" || error.code === "NOT_FOUND")) return;
