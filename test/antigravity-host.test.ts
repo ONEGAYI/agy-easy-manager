@@ -105,7 +105,11 @@ test("agentapi 优先执行指定可执行入口、传 Project 环境且不泄�
       process.exitCode = 1;
     } else {
       process.stdout.write(JSON.stringify({
-        args: process.argv.slice(2), projectId: process.env.ANTIGRAVITY_PROJECT_ID,
+        args: process.argv.slice(2),
+        projectId: process.env.ANTIGRAVITY_PROJECT_ID ?? null,
+        conversationId: process.env.ANTIGRAVITY_CONVERSATION_ID ?? null,
+        trajectoryId: process.env.ANTIGRAVITY_TRAJECTORY_ID ?? null,
+        sourceMetadata: process.env.ANTIGRAVITY_SOURCE_METADATA ?? null,
       }));
     }
   `);
@@ -123,14 +127,23 @@ test("agentapi 优先执行指定可执行入口、传 Project 环境且不泄�
     `],
     {
       cwd: fixture.pluginDataDir,
-      env: { ...process.env, ...fixture.env, ANTIGRAVITY_AGENTAPI_EXE: process.execPath, ANTIGRAVITY_PROJECT_ID: "p1" },
+      env: {
+        ...process.env, ...fixture.env, ANTIGRAVITY_AGENTAPI_EXE: process.execPath, ANTIGRAVITY_PROJECT_ID: "p1",
+        ANTIGRAVITY_CONVERSATION_ID: "c1", ANTIGRAVITY_TRAJECTORY_ID: "t1", ANTIGRAVITY_SOURCE_METADATA: "meta",
+      },
       timeout: 5_000,
     },
   );
   assertNoCsrf(stdout);
   assertNoCsrf(stderr);
   const { result, failure, original } = JSON.parse(stdout);
-  assert.deepEqual(result, { args: ["get-conversation-metadata", "conversation-id"], projectId: "p2" });
+  assert.deepEqual(result, {
+    args: ["get-conversation-metadata", "conversation-id"],
+    projectId: "p2",
+    conversationId: null,
+    trajectoryId: null,
+    sourceMetadata: null,
+  });
   assert.equal(original, "p1");
   assert.match(failure.message, /agentapi/);
 });

@@ -6,7 +6,7 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { PACKAGE_NAME } from "../version.js";
-import { createPluginManifests, PLUGIN_LOGO, SIDECAR_DIR, SIDECAR_MANIFEST } from "./manifest.js";
+import { createPluginManifests, PLUGIN_LOGO, PLUGIN_README, SIDECAR_DIR, SIDECAR_MANIFEST } from "./manifest.js";
 
 export type InstallStep = "sidecar-withdrawn" | "runtime-synced" | "manifests-written" | "verified" | "sidecar-published";
 
@@ -187,8 +187,9 @@ function installLocked(
       .map((path) => path.slice(0, -3) + ".js"),
   ]);
   requireFiles(sourceDist, runtimeFiles, "；请先执行 npm run build。");
-  requireFiles(repoRoot, [PLUGIN_LOGO]);
+  requireFiles(repoRoot, [PLUGIN_LOGO, PLUGIN_README]);
   const logoBytes = readFileSync(join(repoRoot, PLUGIN_LOGO));
+  const readmeBytes = readFileSync(join(repoRoot, PLUGIN_README));
   const { name, version, private: isPrivate, type, engines, dependencies } =
     readJson<RuntimePackage>(join(repoRoot, "package.json"));
   const runtimePackage: RuntimePackage = { name, version, private: isPrivate, type, engines, dependencies };
@@ -230,8 +231,9 @@ function installLocked(
     if (upgrading || path !== "plugin.json") writeFileAtomically(join(target, path), contents);
   }
   writeFileAtomically(join(target, PLUGIN_LOGO), logoBytes);
+  writeFileAtomically(join(target, PLUGIN_README), readmeBytes);
   onStep?.("manifests-written");
-  requireFiles(target, ["package.json", PLUGIN_LOGO, ...Object.keys(files)]);
+  requireFiles(target, ["package.json", PLUGIN_LOGO, PLUGIN_README, ...Object.keys(files)]);
   requireFiles(targetDist, runtimeFiles);
   requireFiles(target, packages.map((path) => join(path, "package.json")));
   onStep?.("verified");
