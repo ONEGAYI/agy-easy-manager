@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { closeSync, fchmodSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { z } from "zod";
 import { GATEWAY_TOKEN_PATTERN } from "./auth.js";
 
@@ -19,14 +19,14 @@ const handshakeSchema = credential.extend({
   startedAt: z.iso.datetime(),
   previousTokens: z.array(credential).max(MAX_PREVIOUS_TOKENS).optional(),
 });
-const tokenFile = z.object({ tokens: z.array(credential).max(MAX_LIVE_TOKENS) });
+const registeredCredential = credential.extend({ ownerId: z.uuid().optional() });
+const tokenFile = z.object({ tokens: z.array(registeredCredential).max(MAX_LIVE_TOKENS) });
 
 export type GatewayHandshake = Readonly<z.infer<typeof handshakeSchema>>;
 type Credential = z.infer<typeof credential>;
+type RegisteredCredential = z.infer<typeof registeredCredential>;
 
 let windowsUserSid: string | undefined;
-// 同一进程的多个 Gateway 可以共用 scoped token；文件按 (pid, token) 去重。
-const localRegistrations = new Map<string, Set<ReadonlySet<string>>>();
 
 function restrictWindowsAcl(path: string): void {
   const root = process.env.SystemRoot;
@@ -81,7 +81,7 @@ function readLegacyTokens(pluginDataDir: string): Credential[] {
   }
 }
 
-function readRegisteredTokens(path: string): Credential[] {
+function readRegisteredTokens(path: string): RegisteredCredential[] {
   try {
     return tokenFile.parse(JSON.parse(readFileSync(path, "utf8"))).tokens;
   } catch (error) {
@@ -92,30 +92,23 @@ function readRegisteredTokens(path: string): Credential[] {
 }
 
 /** 调用方须在同一 SQLite 写锁下执行注册或退出清理。 */
-export function registerGatewayTokens(pluginDataDir: string, ownTokens: readonly string[], isAlive = isPidAlive) {
-  const path = resolve(pluginDataDir, "gateway-tokens.json");
-  const live = new Map<string, Credential>();
-  const remember = ({ pid, token }: Credential) => live.set(pid + ":" + token, { pid, token });
-  for (const entry of [...readRegisteredTokens(path), ...readLegacyTokens(pluginDataDir)]) {
-    if (isAlive(entry.pid)) remember(entry);
+export function registerGatewayTokens(pluginDataDir: string, ownerId: string, ownTokens: readonly string[], isAlive = isPidAlive) {
+  const path = join(pluginDataDir, "gateway-tokens.json");
+  const tokens = readRegisteredTokens(path).filter(({ pid }) => isAlive(pid));
+  for (const entry of readLegacyTokens(pluginDataDir)) {
+    // 旧握手只补充未登记的令牌，不将已有归属的令牌再登记为无主条目。
+    if (isAlive(entry.pid) && !tokens.some(({ pid, token }) => pid === entry.pid && token === entry.token)) {
+      tokens.push(entry);
+    }
   }
-  for (const token of ownTokens) remember({ pid: process.pid, token });
-  if (live.size > MAX_LIVE_TOKENS) throw new Error("Too many live Gateway credentials to register");
-  const tokens = [...live.values()];
+  for (const token of ownTokens) tokens.push({ ownerId, pid: process.pid, token });
+  if (tokens.length > MAX_LIVE_TOKENS) throw new Error("Too many live Gateway credentials to register");
   publishPrivateJson(path, { tokens });
 
-  const own = new Set(ownTokens);
-  const local = localRegistrations.get(path) ?? new Set<ReadonlySet<string>>();
-  local.add(own);
-  localRegistrations.set(path, local);
   return {
     secrets: [...new Set(tokens.map(({ token }) => token))],
     removeOwned() {
-      local.delete(own);
-      if (local.size === 0) localRegistrations.delete(path);
-      const shared = new Set([...local].flatMap((registration) => [...registration]));
-      const remaining = readRegisteredTokens(path).filter(({ pid, token }) =>
-        isAlive(pid) && (pid !== process.pid || !own.has(token) || shared.has(token)));
+      const remaining = readRegisteredTokens(path).filter((entry) => entry.ownerId !== ownerId && isAlive(entry.pid));
       if (remaining.length > 0) publishPrivateJson(path, { tokens: remaining });
       else rmSync(path, { force: true });
     },

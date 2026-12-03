@@ -788,6 +788,30 @@ for (const clearedBy of ["Stop", "RUNNING → IDLE"]) {
   });
 }
 
+test("R5-B1 迟到的同代及旧代空闲 Stop 不能解开新无号屏障出队", async (t) => {
+  const s = await setup(t);
+  await s.stop({ fullyIdle: false, executionNum: 3 });
+  await s.stop({ executionNum: 3 });
+  await s.stop({ fullyIdle: false });
+  const first = await s.send("等新代次空闲再出队");
+  assert.equal(first.deliveryStatus, "queued");
+  for (const executionNum of [3, 2]) {
+    await s.stop({ executionNum });
+    assert.equal(s.deliveredToB().length, 0, `代次 ${executionNum} 不得触发出队`);
+  }
+  await s.stop({ executionNum: 4 });
+  assert.equal(s.deliveredToB().length, 1);
+  assert.ok(s.deliveredToB()[0].content.includes("messageId: " + first.messageId + "\n"));
+
+  s.setState(B, IDLE);
+  await s.stop({ fullyIdle: false });
+  const second = await s.send("等无号 Stop 再出队");
+  assert.equal(second.deliveryStatus, "queued");
+  await s.stop();
+  assert.equal(s.deliveredToB().length, 2);
+  assert.ok(s.deliveredToB()[1].content.includes("messageId: " + second.messageId + "\n"));
+});
+
 test("同一 messageId 和 threadId 命中两个系统回合时，不返回其中任何一个", async (t) => {
   const s = await setup(t);
   const { threadId } = await s.send("重复转录");

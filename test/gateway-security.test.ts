@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync, fork } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { createConnection, createServer } from "node:net";
 import { join } from "node:path";
@@ -153,6 +153,76 @@ test("R4-B2 握手与令牌文件均为私有 ACL；接班者先退出时保留�
   assert.ok([first.handshake.token, READ_TOKEN, WRITE_TOKEN].every((value) => tokens.some(({ token }) => token === value)));
   await first.close();
   assert.equal(existsSync(tokensPath), false);
+});
+
+test("R5-I1 Windows 大小写路径别名下，接班者退出不会卸载祖先共用的 scoped 令牌", {
+  skip: process.platform !== "win32",
+}, async (t) => {
+  const { fixture, start } = await setup(t);
+  const first = await start();
+  const pluginDataDir = fixture.pluginDataDir.toUpperCase();
+  assert.notEqual(pluginDataDir, fixture.pluginDataDir);
+  const handshakePath = join(pluginDataDir, "gateway.json");
+  const tokensPath = join(pluginDataDir, "gateway-tokens.json");
+  assert.equal(JSON.parse(readFileSync(handshakePath, "utf8")).port, first.handshake.port);
+  const registrations = () => (JSON.parse(readFileSync(tokensPath, "utf8")) as {
+    tokens: { ownerId: string; pid: number; token: string }[];
+  }).tokens;
+  const options = { pluginDataDir, host: fixture.host, csrfToken: FAKE_CSRF_TOKEN };
+  const successor = await startGateway({ ...options, scopedTokens: [{ token: READ_TOKEN, scopes: ["read"] }] });
+  let both: ReturnType<typeof registrations>;
+  try {
+    both = registrations();
+  } finally {
+    await successor.close();
+  }
+  assert.equal(existsSync(handshakePath), false);
+  const remaining = registrations();
+  assert.ok(remaining.some(({ token }) => token === READ_TOKEN), "不得卸载祖先仍持有的共享令牌");
+  const firstOwner = both.find(({ token }) => token === first.handshake.token)?.ownerId;
+  const successorOwner = both.find(({ token }) => token === successor.handshake.token)?.ownerId;
+  const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  assert.match(firstOwner ?? "", uuidV4);
+  assert.match(successorOwner ?? "", uuidV4);
+  assert.notEqual(firstOwner, successorOwner);
+  assert.deepEqual(both.filter(({ token }) => token === READ_TOKEN).map(({ ownerId }) => ownerId), [firstOwner, successorOwner]);
+  assert.equal(remaining.length, 3);
+  assert.ok(remaining.every(({ ownerId, pid }) => ownerId === firstOwner && pid === process.pid));
+
+  // C 没有配置共享 scoped 令牌，必须从存活的 A 登记中取得脱敏值。
+  fixture.conversations = [{
+    id: "a1000000-1234-4567-89ab-cdef01234567", annotations: { title: `前 ${READ_TOKEN} / ${READ_TOKEN} 后` },
+  }];
+  const current = await startGateway(options);
+  try {
+    const { status, json } = await call(current.handshake.port, "/v1/conversations", {
+      Authorization: `Bearer ${current.handshake.token}`,
+    });
+    assert.equal(status, 200);
+    assert.equal((json.conversations as { title: string }[])[0].title, "前 [REDACTED] / [REDACTED] 后");
+    await first.close();
+    assert.equal(JSON.parse(readFileSync(handshakePath, "utf8")).port, current.handshake.port);
+  } finally {
+    await current.close();
+  }
+  assert.equal(existsSync(handshakePath), false);
+  assert.equal(existsSync(tokensPath), false);
+});
+
+test("R5-I1 保留仍存活的旧格式登记，即使本实例使用同一个 scoped 令牌", async (t) => {
+  const { fixture: { pluginDataDir, host } } = await setup(t);
+  const tokensPath = join(pluginDataDir, "gateway-tokens.json");
+  const legacy = { pid: process.pid, token: READ_TOKEN };
+  const dead = { pid: process.pid + 1, token: "t1-dead-legacy-token" };
+  mkdirSync(pluginDataDir, { recursive: true });
+  writeFileSync(tokensPath, JSON.stringify({ tokens: [legacy, dead] }), { mode: 0o600 });
+  const gateway = await startGateway({
+    pluginDataDir, host, csrfToken: FAKE_CSRF_TOKEN, isPidAlive: (pid) => pid === process.pid,
+    scopedTokens: [{ token: READ_TOKEN, scopes: ["read"] }],
+  });
+  await gateway.close();
+  assert.ok(existsSync(tokensPath), "仍存活的旧格式登记不能被本实例卸载");
+  assert.deepEqual(JSON.parse(readFileSync(tokensPath, "utf8")), { tokens: [legacy] });
 });
 
 test("Sidecar CLI 按固定端口更换握手，SIGTERM 关闭监听并清理文件", { timeout: 10_000 }, async (t) => {

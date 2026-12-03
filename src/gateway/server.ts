@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { Directory } from "../domain/directory.js";
@@ -76,6 +77,7 @@ function closeServer(server: Server, probes: AbortController, timeoutMs: number)
 export async function startGateway(options: GatewayOptions): Promise<RunningGateway> {
   const { pluginDataDir, host, shutdownTimeoutMs = 1_000, scopedTokens = [], logger = console.error } = options;
   const csrfToken = options.csrfToken ?? process.env.ANTIGRAVITY_CSRF_TOKEN;
+  const ownerId = randomUUID();
   const token = issueGatewayToken();
   const ownTokens = [token, ...scopedTokens.map((entry) => entry.token)];
   const redact = createRedactor([csrfToken, ...ownTokens]);
@@ -245,7 +247,7 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
     if (address === null || typeof address === "string") throw new Error("Gateway TCP address unavailable");
 
     const handshake: GatewayHandshake = database.withWriteLock(() => {
-      const registration = registerGatewayTokens(pluginDataDir, ownTokens, options.isPidAlive);
+      const registration = registerGatewayTokens(pluginDataDir, ownerId, ownTokens, options.isPidAlive);
       removeOwnedTokens = registration.removeOwned;
       redact.addSecrets(registration.secrets);
       const handshake = Object.freeze({

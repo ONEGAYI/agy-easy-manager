@@ -99,6 +99,31 @@ test("R4-B1 SQLite 严格按代次更新屏障；无号屏障按时间清除，�
   assert.ok(state.setTargetBarrier(target, { executionNum: 6, blockedAt: later }));
 });
 
+test("R5-B1 无号屏障只接受超过已完成水位的带号 Stop，或足够新的无号 Stop", (t) => {
+  const directories = createFixtureDirectories();
+  const state = new GatewayDatabase(directories.pluginDataDir);
+  t.after(() => { state.close(); directories.remove(); });
+  const target = "c1";
+  const completedAt = "2026-12-03T10:00:00.000Z";
+  const blockedAt = "2026-12-03T10:00:01.000Z";
+  const observedAt = "2026-12-03T10:00:02.000Z";
+  assert.ok(state.setTargetBarrier(target, { executionNum: 3, blockedAt: completedAt }));
+  state.clearTargetBarrierOnStop(target, { executionNum: 3, observedAt: completedAt });
+  assert.equal(state.getTargetBarrier(target), undefined);
+
+  assert.ok(state.setTargetBarrier(target, { blockedAt }));
+  for (const executionNum of [3, 2]) {
+    state.clearTargetBarrierOnStop(target, { executionNum, observedAt });
+    assert.deepEqual(state.getTargetBarrier(target), { executionNum: null, blockedAt, seenRunning: false });
+  }
+  state.clearTargetBarrierOnStop(target, { executionNum: 4, observedAt });
+  assert.equal(state.getTargetBarrier(target), undefined);
+
+  assert.ok(state.setTargetBarrier(target, { blockedAt }));
+  state.clearTargetBarrierOnStop(target, { observedAt });
+  assert.equal(state.getTargetBarrier(target), undefined);
+});
+
 test("R4-B1 旧屏障表幂等迁移，保留生效屏障和重启后的已完成代次", (t) => {
   const { pluginDataDir, remove } = createFixtureDirectories();
   t.after(remove);

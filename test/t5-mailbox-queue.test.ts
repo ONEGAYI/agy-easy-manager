@@ -523,6 +523,35 @@ test("R4-I3 唯一起轮超过 2 MiB，字段在大正文前后都可发信和�
   }
 });
 
+test("R5-I3 短行和超长起轮都要求顶层 step_index 为非负安全整数", async (t) => {
+  const { fixture, call } = await setup(t, { queuePollIntervalMs: 60_000 });
+  const oversized = "x".repeat(2 * 1024 * 1024);
+  let attempt = 0;
+  for (const [head, tail, initialized] of [
+    ["", "", false],
+    ["", ',"step_index":-1', false],
+    ['"step_index":1.5,', "", false],
+    ["", ',"step_index":1e-1', false],
+    ["", ',"step_index":1e309', false],
+    ['"step_index":9007199254740992,', "", false],
+    ["", ',"step_index":"0"', false],
+    ["", ',"nested":{"step_index":0}', false],
+    ['"step_index":0,', ',"step_index":null', false],
+    ['"step_index":0,', "", true],
+    ["", ',"step_index":0', true],
+    ["", ',"step_index":10.0e-1', true],
+  ] as const) {
+    for (const content of ["x", oversized]) {
+      fixture.writeTranscript(EMPTY, `{${head}"type":"USER_INPUT","source":"USER_EXPLICIT","content":"${content}"${tail}}\n`);
+      const result = await call("send_message", { to: EMPTY, content: `校验起轮探测 ${++attempt}` },
+        initialized ? undefined : "UNINITIALIZED_CONVERSATION");
+      if (initialized) assert.equal(result.deliveryStatus, "dispatched");
+      else assert.match(String(result.error), /0 轮.*无法跨会话唤醒/);
+    }
+  }
+  assert.equal(fixture.deliveries.length, 6);
+});
+
 test("R4-I3 损坏的超长起轮明确报不可判定，不认领队首；找到有效后续行后恢复", async (t) => {
   const { fixture, gateway, call, setRunState } = await setup(t, { queuePollIntervalMs: 60_000 });
   const damaged = '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"' + "x".repeat(2 * 1024 * 1024);

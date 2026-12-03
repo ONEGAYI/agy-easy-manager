@@ -80,10 +80,14 @@ function parseJsonLine(line: string): unknown {
   }
 }
 
+function isStepIndex(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
 function parseStep(row: unknown) {
   if (!isRecord(row)) return;
   const { step_index: stepIndex, type } = row;
-  if (typeof stepIndex === "number" && Number.isSafeInteger(stepIndex) && stepIndex >= 0 && typeof type === "string" && type) {
+  if (isStepIndex(stepIndex) && typeof type === "string" && type) {
     return { stepIndex, type, row };
   }
 }
@@ -167,8 +171,11 @@ function logsDirectory(appDataDir: string, conversationId: string) {
 type JsonState = "root" | "done" | "objectFirst" | "key" | "colon" | "objectValue" | "objectNext"
   | "arrayFirst" | "arrayValue" | "arrayNext";
 type NumberState = "minus" | "zero" | "integer" | "dot" | "fraction" | "e" | "sign" | "exponent";
-type TurnField = "source" | "type";
+type TurnTextField = "source" | "type";
+type TurnField = TurnTextField | "step_index";
 const MAX_TURN_FIELD_CHARS = 6 * "SYSTEM_MESSAGE".length; // 每个标记字符最多可写成六字符的 \u 转义。
+// binary64 的舍入中点最多有 768 位十进制有效数字（54 位二进制有效数，最低指数为 -1075）。
+const MAX_NUMBER_DIGITS = 768;
 
 function nextNumberState(state: NumberState, char: string): NumberState | undefined {
   const digit = char >= "0" && char <= "9";
@@ -190,18 +197,56 @@ function nextNumberState(state: NumberState, char: string): NumberState | undefi
 
 const numberCanEnd = (state: NumberState) => state === "zero" || state === "integer" || state === "fraction" || state === "exponent";
 
+class StepIndexLiteral {
+  #negative = false;
+  #digits = "";
+  #decimalOrder = 0;
+  #hasNonzeroTail = false;
+  #exponent = 0;
+  #negativeExponent = false;
+
+  write(char: string, state: NumberState): void {
+    if (state === "minus") { this.#negative = true; return; }
+    if (state === "sign") { this.#negativeExponent = char === "-"; return; }
+    if (state === "exponent") {
+      // 抵消小数点的位置后仍远超 binary64 的范围，就不必继续增大指数。
+      this.#exponent = Math.min(this.#exponent * 10 + Number(char), Math.abs(this.#decimalOrder) + 1_000);
+      return;
+    }
+    if (state === "dot" || state === "e") return;
+    if (this.#digits) {
+      if (state === "integer") this.#decimalOrder++;
+    } else {
+      if (state === "fraction") this.#decimalOrder--;
+      if (char === "0") return;
+    }
+    if (this.#digits.length < MAX_NUMBER_DIGITS) this.#digits += char;
+    else if (char !== "0") this.#hasNonzeroTail = true;
+  }
+
+  toNumber(): number {
+    if (!this.#digits) return this.#negative ? -0 : 0;
+    // 截断后若还有非零位，用一位标记它，保留与舍入中点的相对位置。
+    const coefficient = this.#hasNonzeroTail ? this.#digits + "1" : this.#digits;
+    const order = this.#decimalOrder + (this.#negativeExponent ? -this.#exponent : this.#exponent);
+    return Number(`${this.#negative ? "-" : ""}${coefficient}e${order - coefficient.length + 1}`);
+  }
+}
+
 // 只保存嵌套状态和有界的顶层字段片段；完整校验一条记录后才把它作为起轮证据。
 class OversizedTurnProbe {
   readonly #decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   readonly #states: JsonState[] = ["root"];
-  readonly #fields: Partial<Record<TurnField, string>> = {};
+  readonly #fields: Partial<Record<TurnTextField, string>> = {};
   #field?: TurnField;
-  #capture?: "key" | TurnField;
+  #capture?: "key" | TurnTextField;
   #captured = "";
   #inString = false;
   #escaped = false;
   #hexRemaining = 0;
   #number?: NumberState;
+  #stepIndexLiteral?: StepIndexLiteral;
+  #hasStepIndex = false;
   #literal = "";
   #invalid = false;
 
@@ -226,7 +271,7 @@ class OversizedTurnProbe {
     if (this.#invalid || this.#inString || this.#literal || this.#states.length !== 1 || this.#states[0] !== "done"
       || (this.#number && !numberCanEnd(this.#number))) return;
     try { this.#decoder.decode(); } catch { return; }
-    return turnInputKind(this.#fields.type, this.#fields.source) !== undefined;
+    return this.#hasStepIndex && turnInputKind(this.#fields.type, this.#fields.source) !== undefined;
   }
 
   #read(char: string): boolean {
@@ -240,10 +285,15 @@ class OversizedTurnProbe {
       const next = nextNumberState(this.#number, char);
       if (next) {
         this.#number = next;
+        this.#stepIndexLiteral?.write(char, next);
         return true;
       }
       if (!numberCanEnd(this.#number)) return false;
       this.#number = undefined;
+      if (this.#stepIndexLiteral) {
+        this.#hasStepIndex = isStepIndex(this.#stepIndexLiteral.toNumber());
+        this.#stepIndexLiteral = undefined;
+      }
     }
     if (char === " " || char === "\t" || char === "\r") return true;
     const depth = this.#states.length - 1;
@@ -287,24 +337,29 @@ class OversizedTurnProbe {
   }
 
   #startValue(char: string, field?: TurnField): boolean {
-    if (field) this.#fields[field] = undefined;
+    if (field === "step_index") this.#hasStepIndex = false;
+    else if (field) this.#fields[field] = undefined;
     switch (char) {
-      case '"': return this.#startString(field);
+      case '"': return this.#startString(field === "step_index" ? undefined : field);
       case "{": this.#states.push("objectFirst"); return true;
       case "[": this.#states.push("arrayFirst"); return true;
       case "t": this.#literal = "rue"; return true;
       case "f": this.#literal = "alse"; return true;
       case "n": this.#literal = "ull"; return true;
-      case "-": this.#number = "minus"; return true;
-      case "0": this.#number = "zero"; return true;
-      default:
-        if (char < "1" || char > "9") return false;
-        this.#number = "integer";
+      default: {
+        const state = char === "-" ? "minus" : nextNumberState("minus", char);
+        if (!state) return false;
+        this.#number = state;
+        if (field === "step_index") {
+          this.#stepIndexLiteral = new StepIndexLiteral();
+          this.#stepIndexLiteral.write(char, state);
+        }
         return true;
+      }
     }
   }
 
-  #startString(capture?: "key" | TurnField): true {
+  #startString(capture?: "key" | TurnTextField): true {
     this.#inString = true;
     this.#capture = capture;
     this.#captured = "";
@@ -323,8 +378,11 @@ class OversizedTurnProbe {
       this.#inString = false;
       if (this.#capture) {
         const value = JSON.parse('"' + this.#captured + '"') as string;
-        if (this.#capture === "key") this.#field = value === "source" || value === "type" ? value : undefined;
-        else this.#fields[this.#capture] = value;
+        if (this.#capture === "key") {
+          this.#field = value === "source" || value === "type" || value === "step_index" ? value : undefined;
+        } else {
+          this.#fields[this.#capture] = value;
+        }
       }
       return true;
     } else {

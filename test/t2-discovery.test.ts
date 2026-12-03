@@ -368,6 +368,36 @@ test("R4-I2 原生引用只识别结构槽位：拒绝多槽位，不统计标�
   }
 });
 
+test("R5-I2 原生引用拒绝拼接的边界和分散的显式槽位，保留引号内标题", async (t) => {
+  const { fixture, call } = await setup(t);
+  seed(fixture);
+  const directory = new Directory(fixture.host, { listProjectAliases: () => [] });
+  const first = `@[conversation:"甲"] (${FIRST})`;
+  const second = `@[conversation:"乙"] (${SECOND})`;
+  for (const reference of [
+    ...["\n", " ", ", "].map((separator) => first + separator + second),
+    `两条引用：${first}，${second}`,
+    `@[conversation:"甲"] (${FIRST}) 和 (${SECOND})`,
+    `@[conversation:甲 (${FIRST})] (${SECOND})`,
+    `@[conversation:"甲"] 标题里多了 @[conversation (${SECOND})`,
+  ]) {
+    await assert.rejects(directory.resolveConversation(reference), { code: "INVALID_ARGUMENT" });
+    await call("list_conversations", { query: reference }, "INVALID_ARGUMENT");
+    await call("update_conversation", { conversation: reference, pinned: true }, "INVALID_ARGUMENT");
+  }
+  assert.equal(fixture.conversationCalls.length, 0);
+
+  for (const reference of [
+    `@[conversation:"对比 ${FIRST} 和 ${SECOND}"] (${PRIMARY})`,
+    `@[conversation:${JSON.stringify(`标题内的 ${first}`)}] (${PRIMARY})`,
+    `Conversation ID: ${PRIMARY}, Title: 对比 ${FIRST} 和 ${SECOND}`,
+  ]) {
+    assert.equal((await directory.resolveConversation(reference)).id, PRIMARY);
+    assert.deepEqual(ids(await call("list_conversations", { query: reference })), [PRIMARY]);
+    assert.equal((await call("update_conversation", { conversation: reference, pinned: true })).id, PRIMARY);
+  }
+});
+
 test("T2 Stdio：分页游标在宿主重排和删除锚点后仍不漏页，nextStep 逐字对齐", async (t) => {
   const { fixture, call } = await setup(t);
   const expected = Array.from({ length: 105 }, (_, index) =>

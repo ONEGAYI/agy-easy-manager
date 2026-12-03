@@ -13,12 +13,15 @@ import { normalizeWorkspacePaths, readWorkspacePaths, workspaceBasename } from "
 const LS_PAGE_SIZE = 100;
 const LS_MAX_PAGES = 20;
 const WORKSPACE_BATCH_SIZE = 8;
-const GUI_MENTION_PREFIX = /^@\[conversation(?::(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|(?!")[^\]\r\n]+))?\][ \t]*/i;
+const GUI_MENTION_PREFIX = /@\[conversation(?::(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|((?!")[^\]\r\n]+)))?\][ \t]*/i;
+const GUI_MENTION_MARKER = /@\[conversation/i;
+const GUI_MENTION_ID = "\\((" + UUID_SOURCE + ")\\)";
+const GUI_MENTION_SUFFIX = new RegExp("^[^\\r\\n]*" + GUI_MENTION_ID + "$", "i");
+const MULTIPLE_GUI_MENTION_IDS = new RegExp(GUI_MENTION_ID + "[\\s\\S]*" + GUI_MENTION_ID, "i");
 const GUI_LABEL_START = /^Conversation ID[ \t]*:/i;
 const GUI_LABEL_SLOT = new RegExp(GUI_LABEL_START.source + '[ \\t]*(?:('
   + UUID_SOURCE + ')|<(' + UUID_SOURCE + ')>|"(' + UUID_SOURCE + ')")(?=[ \\t,]|$)', "i");
 const GUI_LABEL = new RegExp(GUI_LABEL_SLOT.source + "[ \\t]*(?:,[ \\t]*Title:[^\\r\\n]*)?$", "i");
-const GUI_MENTION_SLOT = new RegExp("\\((" + UUID_SOURCE + ")\\)$", "i");
 const hostPage = z.object({
   conversations: z.array(hostConversation).max(LS_PAGE_SIZE).default([]),
   nextPageToken: z.string().optional(),
@@ -35,9 +38,16 @@ const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 
 function explicitReferenceId(input: string): string | undefined {
   const multipleIds = () => new DomainError("INVALID_ARGUMENT", "请传入一个明确的 Conversation ID");
-  const mention = GUI_MENTION_PREFIX.exec(input);
-  // 已剥去引用标题；只检查结构行首或末尾的 ID 槽位。
+  const firstMention = GUI_MENTION_PREFIX.exec(input);
+  const mention = firstMention?.index === 0 ? firstMention : undefined;
   const selector = mention ? input.slice(mention[0].length) : input;
+  if (mention) {
+    // 引号标题属于文本；未加引号的部分仍须检查引用边界与 ID 槽位。
+    const structure = (mention[1] ?? "") + "]" + selector;
+    if (GUI_MENTION_MARKER.test(structure) || MULTIPLE_GUI_MENTION_IDS.test(structure)) throw multipleIds();
+  } else if (firstMention && GUI_MENTION_PREFIX.test(input.slice(firstMention.index + firstMention[0].length))) {
+    throw multipleIds();
+  }
   if (GUI_LABEL_START.test(selector)) {
     const label = GUI_LABEL.exec(selector);
     if (label) return label[1] ?? label[2] ?? label[3];
@@ -46,13 +56,7 @@ function explicitReferenceId(input: string): string | undefined {
   }
   const ids = selector.split(/[\s,;()[\]]+/).filter(Boolean);
   if (ids.length > 1 && ids.every((id) => UUID.test(id))) throw multipleIds();
-  if (mention) {
-    const slot = GUI_MENTION_SLOT.exec(selector);
-    if (slot) {
-      if (GUI_MENTION_SLOT.test(selector.slice(0, slot.index).trimEnd())) throw multipleIds();
-      return slot[1];
-    }
-  }
+  if (mention) return GUI_MENTION_SUFFIX.exec(selector)?.[1];
 }
 
 function lookupKey(identifier: string) {

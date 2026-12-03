@@ -358,6 +358,26 @@ test("转录拒绝超大单行与超大文件；L2 命中首行也不能绕过�
     { code: "TRANSCRIPT_LIMIT_EXCEEDED", message: /文件.*上限/ });
 });
 
+test("R5-I3 超长行中的长数字按 JSON.parse 的数值语义判定起轮", async (t) => {
+  const { appDataDir, remove } = createFixtureDirectories();
+  t.after(remove);
+  const zeros = "0".repeat(900);
+  const midpoint = "1.00000000000000011102230246251565404236316680908203125";
+  const oversized = "x".repeat(2 * 1024 * 1024);
+  for (const [literal, initialized] of [
+    [`1${zeros}e-900`, true],
+    [`1${zeros}e-901`, false],
+    [`${midpoint}${zeros}`, true],
+    [`${midpoint}${zeros}1`, false],
+    [`-1e-${"9".repeat(900)}`, true],
+  ] as const) {
+    const row = `{"type":"USER_INPUT","source":"USER_EXPLICIT","step_index":${literal}}`;
+    assert.equal((await parseTranscriptTurns(row)).length, initialized ? 1 : 0);
+    writeTranscripts(appDataDir, TARGET, [row.slice(0, -1) + `,"content":"${oversized}"}`]);
+    assert.equal(await hasInitializedTurnPrefix(appDataDir, TARGET), initialized);
+  }
+});
+
 test("起轮扫描未到 EOF 时传播可重试 I/O 错误，取消也不返回零轮", async (t) => {
   const { appDataDir, remove } = createFixtureDirectories();
   t.after(remove);

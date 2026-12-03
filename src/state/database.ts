@@ -349,6 +349,8 @@ export class GatewayDatabase {
           )
         WHERE target_barriers.active = 0 OR CASE WHEN target_barriers.execution_num IS NULL
           THEN target_barriers.blocked_at <= excluded.blocked_at
+            AND (target_barriers.last_cleared_execution_num IS NULL
+              OR excluded.last_cleared_execution_num > target_barriers.last_cleared_execution_num)
           ELSE target_barriers.execution_num <= excluded.last_cleared_execution_num END
       `).run(conversationId, executionNum, observedAt);
     });
