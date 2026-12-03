@@ -322,9 +322,12 @@ test("三代 Gateway 并存时，最新服务在 L1、L2 分页、回执和状�
     const onDisk = readHandshake(pluginDataDir);
     assert.equal(onDisk.port, current.handshake.port);
     assert.equal(onDisk.previousTokens, undefined, "新握手不再复制祖先令牌");
-    const registered = JSON.parse(readFileSync(join(pluginDataDir, "gateway-tokens.json"), "utf8")).tokens as Payload[];
-    assert.equal(registered.length, 1);
-    assert.ok(registered[0].pid === process.pid && registered[0].token === current.handshake.token);
+    const registered = JSON.parse(readFileSync(join(pluginDataDir, "gateway-tokens-v2.json"), "utf8")) as {
+      tokens: Payload[]; legacyTokens?: Payload[];
+    };
+    assert.equal(registered.tokens.length, 1);
+    assert.equal(registered.legacyTokens, undefined, "已退出的旧握手令牌必须自动清理");
+    assert.ok(registered.tokens[0].pid === process.pid && registered.tokens[0].token === current.handshake.token);
   } finally {
     await Promise.all([middle.close(), last?.close()]);
   }
@@ -340,7 +343,7 @@ test("R4-B2 接班者正常先退出后，新 Gateway 仍在转录、回执、�
   await middle.close();
 
   const handshakePath = join(pluginDataDir, "gateway.json");
-  const tokensPath = join(pluginDataDir, "gateway-tokens.json");
+  const tokensPath = join(pluginDataDir, "gateway-tokens-v2.json");
   const ancestorTokens = [s.gateway.handshake.token, READ_TOKEN, WRITE_TOKEN];
   assert.equal(existsSync(handshakePath), false);
   const registered = JSON.parse(readFileSync(tokensPath, "utf8")).tokens as Payload[];

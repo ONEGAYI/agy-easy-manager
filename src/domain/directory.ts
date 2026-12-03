@@ -13,15 +13,16 @@ import { normalizeWorkspacePaths, readWorkspacePaths, workspaceBasename } from "
 const LS_PAGE_SIZE = 100;
 const LS_MAX_PAGES = 20;
 const WORKSPACE_BATCH_SIZE = 8;
-const GUI_MENTION_PREFIX = /@\[conversation(?::(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|((?!")[^\]\r\n]+)))?\][ \t]*/i;
-const GUI_MENTION_MARKER = /@\[conversation/i;
+const GUI_MENTION_PREFIX = /^@\[conversation(?::(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|((?!")[^\]\r\n]+)))?\][ \t]*/i;
+const GUI_MENTION_MARKER = /@\[conversation/gi;
 const GUI_MENTION_ID = "\\((" + UUID_SOURCE + ")\\)";
 const GUI_MENTION_SUFFIX = new RegExp("^[^\\r\\n]*" + GUI_MENTION_ID + "$", "i");
-const MULTIPLE_GUI_MENTION_IDS = new RegExp(GUI_MENTION_ID + "[\\s\\S]*" + GUI_MENTION_ID, "i");
-const GUI_LABEL_START = /^Conversation ID[ \t]*:/i;
-const GUI_LABEL_SLOT = new RegExp(GUI_LABEL_START.source + '[ \\t]*(?:('
-  + UUID_SOURCE + ')|<(' + UUID_SOURCE + ')>|"(' + UUID_SOURCE + ')")(?=[ \\t,]|$)', "i");
-const GUI_LABEL = new RegExp(GUI_LABEL_SLOT.source + "[ \\t]*(?:,[ \\t]*Title:[^\\r\\n]*)?$", "i");
+const GUI_LABEL_PREFIX = /Conversation ID[ \t]*:[ \t]*/.source;
+const GUI_LABEL_START = new RegExp("^" + GUI_LABEL_PREFIX, "i");
+const GUI_LABEL_SLOT = GUI_LABEL_PREFIX + '(?:('
+  + UUID_SOURCE + ')(?![\\w-])|<(' + UUID_SOURCE + ')>|"(' + UUID_SOURCE + ')")';
+const GUI_LABEL = new RegExp("^" + GUI_LABEL_SLOT + "[ \\t]*(,[ \\t]*Title:[^\\r\\n\\u2028\\u2029]*)?$", "i");
+const GUI_ID_SLOTS = new RegExp(GUI_MENTION_ID + "|\\b" + GUI_LABEL_SLOT, "gi");
 const hostPage = z.object({
   conversations: z.array(hostConversation).max(LS_PAGE_SIZE).default([]),
   nextPageToken: z.string().optional(),
@@ -38,22 +39,20 @@ const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 
 function explicitReferenceId(input: string): string | undefined {
   const multipleIds = () => new DomainError("INVALID_ARGUMENT", "请传入一个明确的 Conversation ID");
-  const firstMention = GUI_MENTION_PREFIX.exec(input);
-  const mention = firstMention?.index === 0 ? firstMention : undefined;
+  const mention = GUI_MENTION_PREFIX.exec(input);
   const selector = mention ? input.slice(mention[0].length) : input;
-  if (mention) {
-    // 引号标题属于文本；未加引号的部分仍须检查引用边界与 ID 槽位。
-    const structure = (mention[1] ?? "") + "]" + selector;
-    if (GUI_MENTION_MARKER.test(structure) || MULTIPLE_GUI_MENTION_IDS.test(structure)) throw multipleIds();
-  } else if (firstMention && GUI_MENTION_PREFIX.test(input.slice(firstMention.index + firstMention[0].length))) {
+  const label = GUI_LABEL.exec(selector);
+  const titleSuffix = label?.[4];
+  // 仅合法单行标签的 Title 后缀和 mention 引号内的标题是文本，不参与槽位检查。
+  const structure = (mention?.[1] ?? "") + "\n" + (titleSuffix ? selector.slice(0, -titleSuffix.length) : selector);
+  const labelStart = GUI_LABEL_START.test(selector);
+  const explicit = Boolean(mention || labelStart);
+  // 普通标题可以提到一个 mention；显式引用只能有已消费的边界，且结构区只能有一个 ID 槽位。
+  const markers = structure.match(GUI_MENTION_MARKER)?.length ?? 0;
+  if (markers > (explicit ? 0 : 1) || (explicit && (structure.match(GUI_ID_SLOTS)?.length ?? 0) > 1)) {
     throw multipleIds();
   }
-  if (GUI_LABEL_START.test(selector)) {
-    const label = GUI_LABEL.exec(selector);
-    if (label) return label[1] ?? label[2] ?? label[3];
-    if (selector.split(/\r\n?|\n/).filter((line) => GUI_LABEL_SLOT.test(line.trimStart())).length > 1) throw multipleIds();
-    return;
-  }
+  if (labelStart) return label?.[1] ?? label?.[2] ?? label?.[3];
   const ids = selector.split(/[\s,;()[\]]+/).filter(Boolean);
   if (ids.length > 1 && ids.every((id) => UUID.test(id))) throw multipleIds();
   if (mention) return GUI_MENTION_SUFFIX.exec(selector)?.[1];

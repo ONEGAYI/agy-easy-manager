@@ -19,12 +19,15 @@ const handshakeSchema = credential.extend({
   startedAt: z.iso.datetime(),
   previousTokens: z.array(credential).max(MAX_PREVIOUS_TOKENS).optional(),
 });
-const registeredCredential = credential.extend({ ownerId: z.uuid().optional() });
-const tokenFile = z.object({ tokens: z.array(registeredCredential).max(MAX_LIVE_TOKENS) });
+const legacyTokenFile = z.object({ tokens: z.array(credential).max(MAX_LIVE_TOKENS) });
+const ownedTokenFile = z.object({
+  tokens: z.array(credential.extend({ ownerId: z.uuid() })).max(MAX_LIVE_TOKENS),
+  legacyTokens: z.array(credential).max(MAX_LIVE_TOKENS).optional(),
+});
 
 export type GatewayHandshake = Readonly<z.infer<typeof handshakeSchema>>;
 type Credential = z.infer<typeof credential>;
-type RegisteredCredential = z.infer<typeof registeredCredential>;
+type OwnedTokenData = z.infer<typeof ownedTokenFile>;
 
 let windowsUserSid: string | undefined;
 
@@ -81,36 +84,52 @@ function readLegacyTokens(pluginDataDir: string): Credential[] {
   }
 }
 
-function readRegisteredTokens(path: string): RegisteredCredential[] {
+function readTokenFile<T>(path: string, schema: z.ZodType<T>, empty: T): T {
   try {
-    return tokenFile.parse(JSON.parse(readFileSync(path, "utf8"))).tokens;
+    return schema.parse(JSON.parse(readFileSync(path, "utf8")));
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return empty;
     // 不能带着不完整的脱敏集启动，也不能把解析异常中的凭证内容传给日志。
     throw new Error("Cannot read the Gateway credential file");
   }
 }
 
+function serializeOwnedTokens(tokens: OwnedTokenData["tokens"], legacyTokens: readonly Credential[]) {
+  return legacyTokens.length > 0 ? { tokens, legacyTokens } : { tokens };
+}
+
 /** 调用方须在同一 SQLite 写锁下执行注册或退出清理。 */
 export function registerGatewayTokens(pluginDataDir: string, ownerId: string, ownTokens: readonly string[], isAlive = isPidAlive) {
-  const path = join(pluginDataDir, "gateway-tokens.json");
-  const tokens = readRegisteredTokens(path).filter(({ pid }) => isAlive(pid));
-  for (const entry of readLegacyTokens(pluginDataDir)) {
-    // 旧握手只补充未登记的令牌，不将已有归属的令牌再登记为无主条目。
-    if (isAlive(entry.pid) && !tokens.some(({ pid, token }) => pid === entry.pid && token === entry.token)) {
-      tokens.push(entry);
-    }
-  }
+  const path = join(pluginDataDir, "gateway-tokens-v2.json");
+  const current = readTokenFile(path, ownedTokenFile, { tokens: [] });
+  const tokens = current.tokens.filter(({ pid }) => isAlive(pid));
   for (const token of ownTokens) tokens.push({ ownerId, pid: process.pid, token });
   if (tokens.length > MAX_LIVE_TOKENS) throw new Error("Too many live Gateway credentials to register");
-  publishPrivateJson(path, { tokens });
+
+  // 旧版独立登记文件只读不写；先校验再发布，避免拒绝启动时留下本实例的登记。
+  const legacyFileTokens = readTokenFile(join(pluginDataDir, "gateway-tokens.json"), legacyTokenFile, { tokens: [] })
+    .tokens.filter(({ pid }) => isAlive(pid));
+  // 即将被本实例覆盖的旧握手令牌（且未在旧登记或新版登记中）转存到 legacyTokens，确保跨两代交接不丢脱敏。
+  const legacyTokens = (current.legacyTokens ?? []).filter(({ pid }) => isAlive(pid));
+  const tracked = (candidate: Credential) =>
+    [...tokens, ...legacyFileTokens, ...legacyTokens].some(({ pid, token }) => pid === candidate.pid && token === candidate.token);
+  for (const entry of readLegacyTokens(pluginDataDir)) {
+    if (isAlive(entry.pid) && !tracked(entry)) legacyTokens.push(entry);
+  }
+  if (legacyTokens.length > MAX_LIVE_TOKENS) throw new Error("Too many live Gateway credentials to register");
+  publishPrivateJson(path, serializeOwnedTokens(tokens, legacyTokens));
 
   return {
-    secrets: [...new Set(tokens.map(({ token }) => token))],
+    secrets: [...new Set([...tokens, ...legacyFileTokens, ...legacyTokens].map(({ token }) => token))],
     removeOwned() {
-      const remaining = readRegisteredTokens(path).filter((entry) => entry.ownerId !== ownerId && isAlive(entry.pid));
-      if (remaining.length > 0) publishPrivateJson(path, { tokens: remaining });
-      else rmSync(path, { force: true });
+      const latest = readTokenFile(path, ownedTokenFile, { tokens: [] });
+      const remainingTokens = latest.tokens.filter((entry) => entry.ownerId !== ownerId && isAlive(entry.pid));
+      const remainingLegacy = (latest.legacyTokens ?? []).filter(({ pid }) => isAlive(pid));
+      if (remainingTokens.length > 0 || remainingLegacy.length > 0) {
+        publishPrivateJson(path, serializeOwnedTokens(remainingTokens, remainingLegacy));
+      } else {
+        rmSync(path, { force: true });
+      }
     },
   };
 }

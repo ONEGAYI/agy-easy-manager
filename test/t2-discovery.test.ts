@@ -398,6 +398,57 @@ test("R5-I2 原生引用拒绝拼接的边界和分散的显式槽位，保留�
   }
 });
 
+test("R6-I1 混合显式 ID 槽位和跨行拼接在三个入口都被拒绝", async (t) => {
+  const { fixture, call } = await setup(t);
+  seed(fixture);
+  const directory = new Directory(fixture.host, { listProjectAliases: () => [] });
+  for (const reference of [
+    `@[conversation:甲 (${PRIMARY})] Conversation ID: ${FIRST}, Title: 甲`,
+    `@[conversation:甲 (${PRIMARY})] Conversation ID: ${PRIMARY}, Title: 甲`,
+    `@[conversation:"甲"] (${PRIMARY}) Conversation ID: ${FIRST}`,
+    `@[conversation:"甲"] Conversation ID: ${PRIMARY} (${FIRST})`,
+    `@[conversation:甲 Conversation ID: ${PRIMARY}] (${FIRST})`,
+    `@[conversation:甲 Conversation ID: <${PRIMARY}>。] (${FIRST})`,
+    `Conversation ID: ${PRIMARY} (${FIRST})`,
+    `Conversation ID: ${PRIMARY}, Conversation ID: <${FIRST}>`,
+    `@[conversation:"甲"] Conversation ID: ${PRIMARY}, Title: 甲\n@[conversation:"乙"] (${FIRST})`,
+  ]) {
+    await assert.rejects(directory.resolveConversation(reference), {
+      code: "INVALID_ARGUMENT", message: "请传入一个明确的 Conversation ID",
+    }, reference);
+    await call("list_conversations", { query: reference }, "INVALID_ARGUMENT");
+    await call("update_conversation", { conversation: reference, pinned: true }, "INVALID_ARGUMENT");
+  }
+  assert.deepEqual(fixture.conversationCalls, []);
+});
+
+test("R6-I1 单行引用的 Title 文本与普通多括号/标签标题不误判为多槽位", async (t) => {
+  const { fixture, call } = await setup(t);
+  const plainTitle = `Conversation ID: ${FIRST} 与 ${SECOND}`;
+  const bracketTitle = `对比 (${FIRST}) 与 (${SECOND}) 的日志`;
+  const doubleLabelTitle = `排查 Conversation ID: ${FIRST} 与 Conversation ID: ${SECOND}`;
+  fixture.conversations = [
+    { id: PRIMARY, annotations: { title: plainTitle } },
+    { id: FIRST, annotations: { title: bracketTitle } },
+    { id: SECOND, annotations: { title: doubleLabelTitle } },
+  ];
+  const directory = new Directory(fixture.host, { listProjectAliases: () => [] });
+  for (const [reference, expectedId] of [
+    [`@[conversation:"甲"] Conversation ID: ${PRIMARY}, Title: 比较 (${FIRST}) 与 (${SECOND})`, PRIMARY],
+    [`@[conversation:甲] Conversation ID: ${PRIMARY}, Title: 比较 (${FIRST}) 与 (${SECOND})`, PRIMARY],
+    [`@[conversation:"甲"] Conversation ID: <${PRIMARY}>, Title: 另一个 Conversation ID: ${FIRST}`, PRIMARY],
+    [`Conversation ID: ${PRIMARY}, Title: 比较 (${FIRST}) 与 (${SECOND})`, PRIMARY],
+    [`@[conversation:"甲"] Conversation ID: ${PRIMARY}, Title: 引用了 @[conversation:"乙"] (${FIRST})`, PRIMARY],
+    [plainTitle, PRIMARY],
+    [bracketTitle, FIRST],
+    [doubleLabelTitle, SECOND],
+  ] as const) {
+    assert.equal((await directory.resolveConversation(reference)).id, expectedId, reference);
+    assert.deepEqual(ids(await call("list_conversations", { query: reference })), [expectedId], reference);
+    assert.equal((await call("update_conversation", { conversation: reference, pinned: true })).id, expectedId, reference);
+  }
+});
+
 test("T2 Stdio：分页游标在宿主重排和删除锚点后仍不漏页，nextStep 逐字对齐", async (t) => {
   const { fixture, call } = await setup(t);
   const expected = Array.from({ length: 105 }, (_, index) =>

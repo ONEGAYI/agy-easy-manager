@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync, fork } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { createConnection, createServer } from "node:net";
 import { join } from "node:path";
@@ -10,12 +10,14 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { publishHandshake } from "#app/gateway/handshake";
 import { startGateway, type RunningGateway } from "#app/gateway/server";
 import { GatewayClient } from "#app/mcp/gateway-client";
 import { assertNoCsrf, createFakeAntigravityHost, FAKE_CSRF_TOKEN } from "./fixtures/fake-antigravity-host.js";
 
 const WRITE_TOKEN = "t1-test-write-only";
 const READ_TOKEN = "t1-test-read-only";
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const sidecarCli = fileURLToPath(new URL("../gateway/cli.js", import.meta.url));
 
 async function setup(t: TestContext) {
@@ -141,7 +143,7 @@ test("R4-B2 握手与令牌文件均为私有 ACL；接班者先退出时保留�
   const first = await start();
   const successor = await start();
   const handshakePath = join(fixture.pluginDataDir, "gateway.json");
-  const tokensPath = join(fixture.pluginDataDir, "gateway-tokens.json");
+  const tokensPath = join(fixture.pluginDataDir, "gateway-tokens-v2.json");
   assertPrivateCredentialFile(handshakePath, join(fixture.appDataDir, "gateway-acl.txt"));
   await successor.close();
   assert.equal(existsSync(handshakePath), false);
@@ -163,7 +165,7 @@ test("R5-I1 Windows 大小写路径别名下，接班者退出不会卸载祖先
   const pluginDataDir = fixture.pluginDataDir.toUpperCase();
   assert.notEqual(pluginDataDir, fixture.pluginDataDir);
   const handshakePath = join(pluginDataDir, "gateway.json");
-  const tokensPath = join(pluginDataDir, "gateway-tokens.json");
+  const tokensPath = join(pluginDataDir, "gateway-tokens-v2.json");
   assert.equal(JSON.parse(readFileSync(handshakePath, "utf8")).port, first.handshake.port);
   const registrations = () => (JSON.parse(readFileSync(tokensPath, "utf8")) as {
     tokens: { ownerId: string; pid: number; token: string }[];
@@ -181,9 +183,8 @@ test("R5-I1 Windows 大小写路径别名下，接班者退出不会卸载祖先
   assert.ok(remaining.some(({ token }) => token === READ_TOKEN), "不得卸载祖先仍持有的共享令牌");
   const firstOwner = both.find(({ token }) => token === first.handshake.token)?.ownerId;
   const successorOwner = both.find(({ token }) => token === successor.handshake.token)?.ownerId;
-  const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-  assert.match(firstOwner ?? "", uuidV4);
-  assert.match(successorOwner ?? "", uuidV4);
+  assert.match(firstOwner ?? "", UUID_V4);
+  assert.match(successorOwner ?? "", UUID_V4);
   assert.notEqual(firstOwner, successorOwner);
   assert.deepEqual(both.filter(({ token }) => token === READ_TOKEN).map(({ ownerId }) => ownerId), [firstOwner, successorOwner]);
   assert.equal(remaining.length, 3);
@@ -209,20 +210,115 @@ test("R5-I1 Windows 大小写路径别名下，接班者退出不会卸载祖先
   assert.equal(existsSync(tokensPath), false);
 });
 
-test("R5-I1 保留仍存活的旧格式登记，即使本实例使用同一个 scoped 令牌", async (t) => {
+test("R6-I2 旧版回写和删除旧登记不改变新版归属，接班时仍脱敏旧令牌", async (t) => {
+  const { fixture, logs } = await setup(t);
+  const { pluginDataDir, host } = fixture;
+  const legacyPath = join(pluginDataDir, "gateway-tokens.json");
+  const tokensPath = join(pluginDataDir, "gateway-tokens-v2.json");
+  const legacyPid = process.pid + 1;
+  const earlierPid = process.pid + 2;
+  const legacyToken = "t1-legacy-registration-token";
+  const handshakeToken = "t1-old-handshake-token";
+  const earlierRegistration = { pid: earlierPid, token: "t1-earlier-registration-token" };
+  const earlierHandshake = { pid: earlierPid, token: "t1-earlier-handshake-token" };
+  mkdirSync(pluginDataDir, { recursive: true });
+  writeFileSync(legacyPath, JSON.stringify({
+    tokens: [{ pid: legacyPid, token: legacyToken }, { pid: legacyPid, token: READ_TOKEN }, earlierRegistration],
+  }), { mode: 0o600 });
+  publishHandshake(pluginDataDir, {
+    pid: legacyPid, token: handshakeToken, previousTokens: [earlierHandshake],
+    host: "127.0.0.1", port: 12345, startedAt: "2026-12-01T12:00:00Z", version: "0.1.0",
+  });
+
+  const alivePids = new Set([process.pid, legacyPid, earlierPid]);
+  const gateway = await startGateway({
+    pluginDataDir, host, csrfToken: FAKE_CSRF_TOKEN,
+    logger: (line) => logs.push(line),
+    isPidAlive: (pid) => alivePids.has(pid),
+    scopedTokens: [{ token: READ_TOKEN, scopes: ["read"] }],
+  });
+  try {
+    const secrets = [legacyToken, READ_TOKEN, earlierRegistration.token, handshakeToken, earlierHandshake.token];
+    const title = secrets.join(" / ");
+    const masked = secrets.map(() => "[REDACTED]").join(" / ");
+    fixture.conversations = [{ id: "a1000000-1234-4567-89ab-cdef01234567", annotations: { title } }];
+    const list = () => call(gateway.handshake.port, "/v1/conversations", { Authorization: `Bearer ${READ_TOKEN}` });
+    const { status, json } = await list();
+    assert.equal(status, 200);
+    assert.equal((json.conversations as { title: string }[])[0].title, masked);
+    host.callConversationService = async () => { throw new Error("宿主读取异常：" + title); };
+    assert.equal((await list()).status, 500);
+    assert.ok(logs.some((line) => line.includes("宿主读取异常：" + masked)));
+    assert.ok(secrets.every((token) => !logs.join("\n").includes(token)));
+
+    assert.ok(existsSync(tokensPath), "新版必须使用独立的登记文件");
+    const registration = readFileSync(tokensPath, "utf8");
+    const parsed = JSON.parse(registration) as {
+      tokens: { ownerId: string; pid: number; token: string }[];
+      legacyTokens?: { pid: number; token: string }[];
+    };
+    const { tokens } = parsed;
+    assert.deepEqual(tokens.map(({ token }) => token).sort(), [gateway.handshake.token, READ_TOKEN].sort());
+    assert.match(tokens[0].ownerId, UUID_V4);
+    assert.ok(tokens.every(({ ownerId, pid }) => ownerId === tokens[0].ownerId && pid === process.pid));
+    assert.deepEqual(parsed.legacyTokens, [{ pid: legacyPid, token: handshakeToken }, earlierHandshake]);
+
+    // 模拟 2f9a13b 解析时只留下 pid/token，退出时回写仍存活的旧条目。
+    const legacy = JSON.parse(readFileSync(legacyPath, "utf8")) as { tokens: { pid: number; token: string }[] };
+    const remaining = legacy.tokens.filter(({ pid }) => pid !== legacyPid).map(({ pid, token }) => ({ pid, token }));
+    assert.deepEqual(remaining, [earlierRegistration]);
+    writeFileSync(legacyPath, JSON.stringify({ tokens: remaining }));
+    alivePids.delete(legacyPid);
+    assert.equal(readFileSync(tokensPath, "utf8"), registration);
+    // 最后一个旧实例退出，旧登记文件也被删除。
+    rmSync(legacyPath);
+    alivePids.delete(earlierPid);
+    assert.equal(readFileSync(tokensPath, "utf8"), registration);
+  } finally {
+    await gateway.close();
+  }
+  assert.equal(existsSync(tokensPath), false);
+});
+
+test("R6-I2 新版启动和退出都不改写或删除仍有存活记录的旧登记", async (t) => {
   const { fixture: { pluginDataDir, host } } = await setup(t);
   const tokensPath = join(pluginDataDir, "gateway-tokens.json");
   const legacy = { pid: process.pid, token: READ_TOKEN };
   const dead = { pid: process.pid + 1, token: "t1-dead-legacy-token" };
   mkdirSync(pluginDataDir, { recursive: true });
-  writeFileSync(tokensPath, JSON.stringify({ tokens: [legacy, dead] }), { mode: 0o600 });
+  const original = JSON.stringify({ tokens: [legacy, dead] }, null, 2) + "\n";
+  writeFileSync(tokensPath, original, { mode: 0o600 });
   const gateway = await startGateway({
     pluginDataDir, host, csrfToken: FAKE_CSRF_TOKEN, isPidAlive: (pid) => pid === process.pid,
     scopedTokens: [{ token: READ_TOKEN, scopes: ["read"] }],
   });
-  await gateway.close();
-  assert.ok(existsSync(tokensPath), "仍存活的旧格式登记不能被本实例卸载");
-  assert.deepEqual(JSON.parse(readFileSync(tokensPath, "utf8")), { tokens: [legacy] });
+  try {
+    assert.equal(readFileSync(tokensPath, "utf8"), original);
+  } finally {
+    await gateway.close();
+  }
+  assert.equal(readFileSync(tokensPath, "utf8"), original);
+  assert.equal(existsSync(join(pluginDataDir, "gateway-tokens-v2.json")), false);
+});
+
+test("R6-I2 旧登记损坏或新版登记缺少归属时安全拒绝启动", async (t) => {
+  const { fixture: { pluginDataDir }, logs, start } = await setup(t);
+  mkdirSync(pluginDataDir, { recursive: true });
+  const token = "t1-credential-in-invalid-registration";
+  const unowned = JSON.stringify({ tokens: [{ pid: process.pid, token }] });
+  const v2Path = join(pluginDataDir, "gateway-tokens-v2.json");
+  for (const [path, contents] of [
+    [join(pluginDataDir, "gateway-tokens.json"), unowned.slice(0, -1)],
+    [v2Path, unowned],
+  ]) {
+    writeFileSync(path, contents, { mode: 0o600 });
+    await assert.rejects(start(), { message: "Gateway startup failed: Cannot read the Gateway credential file" });
+    assert.equal(existsSync(join(pluginDataDir, "gateway.json")), false);
+    if (path !== v2Path) assert.equal(existsSync(v2Path), false, "拒绝启动前不得发布新版登记");
+    assert.ok(readFileSync(path, "utf8") === contents, "损坏的登记不能被覆盖");
+    rmSync(path);
+  }
+  assert.ok([token, READ_TOKEN, WRITE_TOKEN].every((secret) => !logs.join("\n").includes(secret)));
 });
 
 test("Sidecar CLI 按固定端口更换握手，SIGTERM 关闭监听并清理文件", { timeout: 10_000 }, async (t) => {
