@@ -2,7 +2,7 @@ import { z } from "zod";
 import { ConversationServiceHttpError, type AntigravityHost } from "../host/antigravity-host.js";
 import type { GatewayDatabase } from "../state/database.js";
 import {
-  CURSOR_PREFIX, hostConversation, normalizeProjectId, OUTSIDE_PROJECT, UUID, UUID_SOURCE,
+  CURSOR_PREFIX, hostConversation, hostConversationReply, normalizeProjectId, OUTSIDE_PROJECT, UUID, UUID_SOURCE,
   type ConversationFilters, type ConversationListing, type ConversationSummary, type HostConversation,
   type ProjectAliasRecord, type ProjectFilters, type ProjectSummary,
 } from "./discovery-contract.js";
@@ -19,8 +19,6 @@ const hostPage = z.object({
   conversations: z.array(hostConversation).max(LS_PAGE_SIZE).default([]),
   nextPageToken: z.string().optional(),
 });
-const hostGet = z.union([z.object({ conversation: hostConversation }), hostConversation]);
-
 type HostFilters = { projectId?: string; tags?: string[]; includeArchived: boolean };
 type ProjectEntry = { aliases: string[]; conversationCount: number; sample?: HostConversation };
 type DirectoryOptions = { signal?: AbortSignal; onWorkspaceError?: (error: unknown) => void };
@@ -135,6 +133,11 @@ export class Directory {
     return summary;
   }
 
+  async summarizeConversation(conversation: HostConversation): Promise<ConversationSummary> {
+    const [summary] = await this.#summarizeConversations([conversation], this.#aliases());
+    return summary;
+  }
+
   async #readWorkspace(projectId: string, conversationId: string): Promise<readonly string[]> {
     const { signal, onWorkspaceError } = this.options;
     const previous = this.#workspaces.get(projectId);
@@ -197,9 +200,10 @@ export class Directory {
     signal?.throwIfAborted();
     const body = { conversationId: id };
     try {
-      const response = hostGet.parse(await this.host.callConversationService<typeof body, unknown>("GetConversation", body, signal));
+      const conversation = hostConversationReply.parse(
+        await this.host.callConversationService<typeof body, unknown>("GetConversation", body, signal),
+      );
       signal?.throwIfAborted();
-      const conversation = "conversation" in response ? response.conversation : response;
       if (conversation.id.toLowerCase() !== id) throw new Error("GetConversation returned a different ID");
       return conversation;
     } catch (error) {

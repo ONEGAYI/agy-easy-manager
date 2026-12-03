@@ -82,6 +82,9 @@ export const hostConversation = z.object({
   state: z.object({ summary: z.string().optional(), runState: runState.optional(), updateTime: z.string().optional() }).optional(),
 });
 
+export const hostConversationReply = z.union([z.object({ conversation: hostConversation }), hostConversation])
+  .transform((reply) => "conversation" in reply ? reply.conversation : reply);
+
 export type ProjectFilters = z.infer<typeof projectFilters>;
 export type ConversationFilters = z.infer<typeof conversationFilters>;
 export type ProjectAliasRecord = z.infer<typeof projectAliasRecord>;

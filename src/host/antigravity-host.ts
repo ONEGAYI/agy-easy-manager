@@ -9,13 +9,23 @@ import { createRedactor, type Redactor } from "../security/redaction.js";
 const exec = promisify(execFile);
 const HEALTH_TIMEOUT_MS = 750;
 const RPC_TIMEOUT_MS = 1_250;
+const CREATE_ERROR_BODY_BYTES = 16 * 1024;
 
 type AgentApiOptions = { projectId?: string; signal?: AbortSignal };
 
 export class ConversationServiceHttpError extends Error {
-  constructor(readonly status: number) {
-    super("ConversationService request failed: HTTP " + status);
+  constructor(readonly status: number, readonly code?: string, message?: string) {
+    super(message ?? "ConversationService request failed: HTTP " + status);
   }
+}
+
+function creationError(status: number, body: unknown, redact: Redactor): ConversationServiceHttpError {
+  const expectedCode = status === 400 ? "invalid_argument" : status === 404 ? "not_found" : undefined;
+  if (expectedCode && typeof body === "object" && body !== null && "code" in body && body.code === expectedCode
+    && "message" in body && typeof body.message === "string" && body.message.length > 0) {
+    return new ConversationServiceHttpError(status, redact.text(expectedCode), redact.text(body.message));
+  }
+  return new ConversationServiceHttpError(status);
 }
 
 export interface AntigravityHost {
@@ -67,6 +77,7 @@ export class RealAntigravityHost implements AntigravityHost {
   async callConversationService<TReq, TRes>(method: string, body: TReq, signal?: AbortSignal): Promise<TRes> {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(method)) throw new Error("Invalid ConversationService method");
     try {
+      const isCreate = method === "CreateConversation";
       const response = await requestLoopbackJson(new URL(`/product.v1.ConversationService/${method}`, this.#origin), {
         method: "POST",
         headers: {
@@ -75,10 +86,13 @@ export class RealAntigravityHost implements AntigravityHost {
           "x-antigravity-csrf-token": this.#csrfToken,
         },
         body: JSON.stringify(body),
+        ...(isCreate && { jsonErrorStatuses: [400, 404], maxJsonErrorBodyBytes: CREATE_ERROR_BODY_BYTES }),
         timeoutMs: RPC_TIMEOUT_MS,
         signal,
       });
-      if (!response.ok) throw new ConversationServiceHttpError(response.status);
+      if (!response.ok) {
+        throw isCreate ? creationError(response.status, response.body, this.#redact) : new ConversationServiceHttpError(response.status);
+      }
       return response.body as TRes;
     } catch (error) {
       if (error instanceof ConversationServiceHttpError) throw error;
