@@ -37,6 +37,8 @@ agy-easy-manager/
 │       └── file-tree/ # 文件树维护技能与查看器
 ├── .gitignore          # Git 忽略规则配置
 ├── AGENTS.md           # 仓库 Agent 规则单一事实源
+├── assets/             # 插件分发静态资源目录
+│   └── logo.svg # 同家族斜边会话矩阵插件矢量 Logo
 ├── CLAUDE.md           # Claude 规则入口
 ├── docs/               # 项目调研、规范与决策文档
 │   ├── adr/                 # 架构决策记录目录

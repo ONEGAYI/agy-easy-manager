@@ -19,6 +19,7 @@ import { readAgentCopySpec } from "./fixtures/agent-copy-spec.js";
 import { assertNoCsrf, createFakeAntigravityHost, FAKE_CSRF_TOKEN } from "./fixtures/fake-antigravity-host.js";
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
+const expectedLogo = readFileSync(join(repoRoot, "assets", "logo.svg"));
 const spec = readAgentCopySpec();
 const sidecarPath = "sidecars/gateway/sidecar.json";
 const hook = { type: "command", command: "node --no-warnings dist/hooks/cli.js", timeout: 5 };
@@ -73,9 +74,11 @@ function assertManifests(dir: string) {
   assert.deepEqual(json(join(dir, "plugin.json")), {
     name: "agy-easy-manager", displayName: "AGY Easy Manager", version,
     description: "零侵入 Antigravity 本地会话管理网关插件，支持跨项目发现、三层结构化阅读、受控发信排队与两阶段安全删除。",
+    logo: "assets/logo.svg",
     author: { name: "ONEGAYI" },
     repository: "https://github.com/ONEGAYI/agy-easy-manager",
   });
+  assert.deepEqual(readFileSync(join(dir, "assets", "logo.svg")), expectedLogo);
   assert.deepEqual(json(join(dir, "mcp_config.json")), { mcpServers: { gateway: mcp } });
   assert.deepEqual(json(join(dir, "hooks.json")), { "agy-easy-manager": { SessionStart: [hook], Stop: [hook] } });
   const rules = readFileSync(join(dir, "rules", "AGENTS.md"), "utf8");
@@ -111,9 +114,12 @@ test("两个真实 CLI 并发隔离构建同一目标，最终插件可独立运
   const source = join(scratch, "source");
   const targetDir = join(scratch, "plugins", "AGY 插件");
   const configPath = join(scratch, "config.json");
+  mkdirSync(join(source, "assets"), { recursive: true });
   mkdirSync(join(source, "scripts"), { recursive: true });
   cpSync(join(repoRoot, "src"), join(source, "src"), { recursive: true });
-  for (const path of ["package.json", "package-lock.json", "tsconfig.json", "tsconfig.build.json", "scripts/install-plugin.mjs"]) {
+  for (const path of [
+    "assets/logo.svg", "package.json", "package-lock.json", "tsconfig.json", "tsconfig.build.json", "scripts/install-plugin.mjs",
+  ]) {
     copyFileSync(join(repoRoot, path), join(source, path));
   }
   symlinkSync(join(repoRoot, "node_modules"), join(source, "node_modules"), "junction");
@@ -316,6 +322,19 @@ test("没有完整编译产物时保持现有 Sidecar；中途写入失败时不
   assert.throws(() => installPlugin({ ...options, repoRoot: join(scratch, "unbuilt") }), /dist.*cli\.js/);
   assert.deepEqual(json(manifest), { old: true });
 
+  const noLogoRepo = join(scratch, "no-logo");
+  mkdirSync(noLogoRepo, { recursive: true });
+  copyFileSync(join(repoRoot, "package.json"), join(noLogoRepo, "package.json"));
+  symlinkSync(join(repoRoot, "src"), join(noLogoRepo, "src"), "junction");
+  symlinkSync(join(repoRoot, "dist"), join(noLogoRepo, "dist"), "junction");
+  assert.throws(() => installPlugin({ ...options, repoRoot: noLogoRepo }), /assets.*logo\.svg/);
+  assert.deepEqual(json(manifest), { old: true });
+
+  writeFileSync(join(targetDir, "assets"), "not a directory");
+  assert.throws(() => installPlugin({ ...options, repoRoot }), /assets/);
+  assert.deepEqual(json(manifest), { old: true });
+  rmSync(join(targetDir, "assets"));
+
   mkdirSync(join(targetDir, "hooks.json"));
   const events: string[] = [];
   assert.throws(() => installPlugin({ ...options, repoRoot, onStep: (step) => events.push(step) }), /hooks\.json/);
@@ -331,6 +350,15 @@ test("没有完整编译产物时保持现有 Sidecar；中途写入失败时不
     },
   }), /dist.*hooks.*cli\.js/);
   assert.ok(!existsSync(join(incomplete, sidecarPath)));
+
+  const missingLogoTarget = join(scratch, "missing-logo-target");
+  assert.throws(() => installPlugin({
+    ...options, targetDir: missingLogoTarget, repoRoot,
+    onStep(step) {
+      if (step === "manifests-written") rmSync(join(missingLogoTarget, "assets", "logo.svg"));
+    },
+  }), /assets.*logo\.svg/);
+  assert.ok(!existsSync(join(missingLogoTarget, sidecarPath)));
 });
 
 test("安装 CLI 拒绝非本插件的非空 --target，原有文件不变", (t) => {
