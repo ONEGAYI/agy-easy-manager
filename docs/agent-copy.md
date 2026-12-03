@@ -8,7 +8,7 @@
 - 插件常驻规则 `rules/AGENTS.md`：**≤ 10 行**（含标题与空行）。
 - `help()` 索引输出：**≤ 20 行**；单个工具手册：**≤ 25 行**。
 - 响应 `nextStep` 字段：**≤ 120 字符**，单行。
-- JSON Schema 属性描述：仅对枚举语义或非自明格式添加 **≤ 25 字符**短注；自明基础字段（如 `title`、`content`、`pinned`、`starred`、`archived`、`pageSize`、`pageToken`）不写冗余长注。
+- JSON Schema 属性描述：仅对枚举语义或非自明格式添加 **≤ 45 字符**短注；自明基础字段（如 `title`、`content`、`pinned`、`starred`、`archived`、`pageSize`、`pageToken`）不写冗余长注。
 
 ---
 
@@ -37,7 +37,7 @@
 - `conversation`：`目标 Conversation 的精确 UUID、唯一短前缀或标题`
 - `mode`（`read_conversation_messages`）：`渐进视图：outline（目录）| turns（正文）| step（单步原文）`
 - `mode`（`manage_queue`）：`操作模式：queue | threads | thread_detail | cancel`
-- `ifBusy`：`忙碌策略：queue（默认入队）| reject（拒发）| replace_pending（替换同线程待发）`
+- `ifBusy`：`忙碌策略：queue（默认）| reject | replace_pending`
 - `fromConversationId`：`发送方 Conversation ID；期望回信时传入当前会话 ID`
 - `confirmToken`：`Dry-Run 阶段签发的一次性确认令牌；留空则仅预演`
 - `model`：`模型档位（flash_lite/flash/pro）或完整模型 ID`
@@ -82,7 +82,7 @@ agy-easy-manager 工具索引（调 help({ tool: "<名称>" }) 查完整手册�
 ```text
 用途：检查本地 Gateway 健康状态、与 Antigravity LS 的连通性、已知 Project 数与待发队列概况。
 参数：无。
-返回：version、uptimeSec、lsConnected、projectCount、queuedEnvelopeCount、activeWaiters。
+返回：version、uptimeSec、lsConnected、projectCount（分页触顶时附 projectCountTruncated）、queuedEnvelopeCount、activeWaiters。
 示例：gateway_status({})
 ```
 
@@ -197,7 +197,7 @@ agy-easy-manager 工具索引（调 help({ tool: "<名称>" }) 查完整手册�
 - timeoutSec（可选，默认 30，上限 120）：最大等待秒数。
 返回：
 - replyKind="explicit"：对方主动向同线程回信，返回回信正文。
-- replyKind="turn_completed"：对方完成本轮回答进入 IDLE（未显式回信），自动返回其最新一轮 L1 最终回复。
+- replyKind="turn_completed"：在宿主转录可靠匹配已派发信封且该新回合结束后，返回对应 L1 最终回复；无法可靠匹配时不取最新回复兜底。
 - status="timed_out"：超时未完成，消息仍在正常执行。
 示例：wait_reply({ threadId: "thr_01...", timeoutSec: 30 })
 ```
@@ -223,9 +223,9 @@ agy-easy-manager 工具索引（调 help({ tool: "<名称>" }) 查完整手册�
 
 | 触发分支 | 锁定 `nextStep` 模板（单行 ≤ 120 字符） |
 |---|---|
-| `read_conversation_messages` (`outline`) | `已返回目录。调 read_conversation_messages({ conversation: "{{id}}", mode: "turns", tail: 5 }) 读正文。` |
-| `read_conversation_messages` (`turns`, 未截断) | `需查工具输出或报错时，调 read_conversation_messages({ conversation: "{{id}}", mode: "step", stepIndex: <步号> })。` |
-| `read_conversation_messages` (`turns`, 已截断) | `正文已截断。缩小 turnRange，或调 read_conversation_messages({ conversation: "{{id}}", mode: "step", stepIndex: <步号> })。` |
+| `read_conversation_messages` (`outline`) | `已返回目录。调 read_conversation_messages({conversation:"{{id}}",mode:"turns",tail:5})。` |
+| `read_conversation_messages` (`turns`, 未截断) | `查详情调 read_conversation_messages({conversation:"{{id}}",mode:"step",stepIndex:<步号>})。` |
+| `read_conversation_messages` (`turns`, 已截断) | `正文已截断。缩小 turnRange，或传 mode: "step" 与 stepIndex 钻取单步原文。` |
 | `read_conversation_messages` (`step`, 有剩余分片) | `当前步骤仍有剩余内容，传 offset: {{nextOffset}} 继续分片读取。` |
 | `list_projects` | `用返回的 projectId 或 alias 调 list_conversations({ project: "<id或alias>" }) 查看会话。` |
 | `list_conversations` (有 `nextPageToken`) | `传 pageToken: "{{nextPageToken}}" 翻页；阅读会话先调 read_conversation_messages(mode="outline")。` |
