@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -59,6 +59,7 @@ type FakeConversation = {
 
 type FakeWorkspace = { workspaceUris?: string[]; workspaces?: { workspaceFolderAbsoluteUri: string }[] };
 type AgentApiCall = { args: string[]; projectId?: string };
+type Delivery = { recipientId: string; content: string; title?: string; projectId?: string };
 const projectOf = (conversation: FakeConversation) => conversation.metadata?.projectId || conversation.projectId;
 const models = ["flash_lite", "flash", "pro", "gemini-3.5-flash-lite", "gemini-4-hydrogen-tiered-high"];
 
@@ -86,6 +87,9 @@ export async function createFakeAntigravityHost() {
     conversationCalls: [] as Array<{ method: string; body: unknown }>,
     agentApiCalls: [] as AgentApiCall[],
     agentApiResponse: undefined as ((call: AgentApiCall) => unknown) | undefined,
+    deliveries: [] as Delivery[],
+    wakeOnDelivery: false,
+    beforeDelivery: undefined as ((delivery: Delivery, signal?: AbortSignal) => void | Promise<void>) | undefined,
   };
 
   async function serve(request: IncomingMessage, response: ServerResponse) {
@@ -236,6 +240,20 @@ export async function createFakeAntigravityHost() {
       const call = { args: [...args], projectId: options?.projectId };
       fixture.agentApiCalls.push(call);
       if (fixture.agentApiResponse) return fixture.agentApiResponse(call);
+      if (args[0] === "send-message") {
+        const titled = args[1] === "--title";
+        const [recipientId, content, ...rest] = args.slice(titled ? 3 : 1);
+        assert.ok(recipientId && content && rest.length === 0, "invalid fake send-message arguments");
+        const conversation = fixture.conversations.find(({ id }) => id.toLowerCase() === recipientId.toLowerCase());
+        assert.ok(conversation, "unknown recipient");
+        const projectId = projectOf(conversation) || "outside-of-project";
+        assert.equal(call.projectId ?? "outside-of-project", projectId, "send-message must use the target Project");
+        const delivery = { recipientId, content, title: titled ? args[2] : undefined, projectId: call.projectId };
+        await fixture.beforeDelivery?.(delivery, options?.signal);
+        fixture.deliveries.push(delivery);
+        if (fixture.wakeOnDelivery) conversation.state = { ...conversation.state, runState: "RUN_STATE_RUNNING" };
+        return { ok: true };
+      }
       if (args[0] !== "get-conversation-metadata") return { ok: true };
       const conversation = fixture.conversations.find(({ id }) => id === args[1]);
       if (!conversation) throw new Error("Conversation not found");
@@ -248,12 +266,27 @@ export async function createFakeAntigravityHost() {
     },
   };
 
+  function writeArtifact(conversationId: string, folder: string[], name: string, content: string) {
+    assert.ok(fixture.conversations.some(({ id }) => id === conversationId));
+    const dir = join(directories.appDataDir, "brain", conversationId, ".system_generated", ...folder);
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, name);
+    writeFileSync(path, content, "utf8");
+    return path;
+  }
+
   return Object.assign(fixture, {
     host,
     realHost,
     env,
     pluginDataDir: directories.pluginDataDir,
     appDataDir: directories.appDataDir,
+    writeTranscript(conversationId: string, content = '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"开始"}\n') {
+      return writeArtifact(conversationId, ["logs"], "transcript.jsonl", content);
+    },
+    writeUndelivered(conversationId: string) {
+      return writeArtifact(conversationId, ["messages", "undelivered"], "pending.json", "{}");
+    },
     async close() {
       try {
         await new Promise<void>((resolve, reject) => {

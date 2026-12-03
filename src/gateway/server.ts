@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { Directory } from "../domain/directory.js";
 import { DomainError, type DomainErrorCode } from "../domain/errors.js";
 import { ConversationLifecycle } from "../domain/lifecycle.js";
+import { MailboxService, type MailboxSafetyOptions } from "../domain/mailbox.js";
 import type { AntigravityHost } from "../host/antigravity-host.js";
 import { isLoopbackAuthority } from "../security/loopback.js";
 import { createRedactor } from "../security/redaction.js";
@@ -13,6 +14,7 @@ import { publishHandshake, removeOwnedHandshake, type GatewayHandshake } from ".
 import { discoveryRoutes } from "./routes/discovery.js";
 import { hasBody, RequestBodyTooLarge, type HttpRoute } from "./routes/http.js";
 import { lifecycleRoutes } from "./routes/lifecycle.js";
+import { mailboxRoutes } from "./routes/mailbox.js";
 import { messageReadRoute } from "./routes/messages.js";
 import { readProjectStatus, type GatewayStatus } from "./status.js";
 
@@ -28,6 +30,13 @@ const DOMAIN_STATUS: Record<DomainErrorCode, number> = {
   DRY_RUN_TOKEN_EXPIRED: 410,
   DRY_RUN_TOKEN_CONSUMED: 409,
   DRY_RUN_TARGET_MISMATCH: 409,
+  UNINITIALIZED_CONVERSATION: 409,
+  TARGET_BUSY: 409,
+  ENVELOPE_NOT_CANCELLABLE: 409,
+  HOP_LIMIT_EXCEEDED: 409,
+  RATE_LIMITED: 429,
+  DUPLICATE_MESSAGE: 409,
+  DISPATCH_FAILED: 502,
 };
 
 export type GatewayOptions = {
@@ -39,10 +48,13 @@ export type GatewayOptions = {
   scopedTokens?: readonly ScopedToken[];
   logger?: (line: string) => void;
   now?: () => number;
+  mailboxOptions?: MailboxSafetyOptions;
+  queuePollIntervalMs?: number;
 };
 
 export type RunningGateway = {
   readonly handshake: GatewayHandshake;
+  readonly mailbox: Pick<MailboxService, "drainTarget" | "onEnvelopeEvent">;
   close(): Promise<void>;
 };
 
@@ -64,14 +76,18 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
   const token = issueGatewayToken();
   const probes = new AbortController();
   let db: GatewayDatabase | undefined;
+  let mailbox: MailboxService | undefined;
   let server: Server | undefined;
   let published = false;
 
   const release = async () => {
+    mailbox?.stopPolling();
     try {
       if (server?.listening) await closeServer(server, probes, shutdownTimeoutMs);
+      else probes.abort();
     } finally {
       try {
+        await mailbox?.settleDispatches();
         if (published) {
           await db?.withWriteLockRetry(() => removeOwnedHandshake(pluginDataDir, token), HANDSHAKE_CLEANUP_RETRY);
         }
@@ -93,6 +109,10 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
       signal: probes.signal,
       onWorkspaceError: (error) => log("Antigravity workspace discovery failed", error),
     });
+    mailbox = new MailboxService(host, directory, database, {
+      ...options.mailboxOptions, signal: probes.signal,
+      onError: (error) => log("Antigravity mailbox failed", error),
+    });
     const routes: HttpRoute[] = [
       { path: "/healthz", method: "GET", run: () => ({ status: "ok", version: VERSION, uptimeSec: uptimeSec() }) },
       { path: "/v1/status", method: "GET", scope: "read", async run({ signal }): Promise<GatewayStatus> {
@@ -110,6 +130,7 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
       ...discoveryRoutes(directory, database),
       messageReadRoute(directory, host.appDataDir, redact.text),
       ...lifecycleRoutes(new ConversationLifecycle(host, directory, database, { signal: probes.signal, now: options.now })),
+      ...mailboxRoutes(mailbox),
     ];
 
     function sendJson(response: ServerResponse, code: number, payload: object) {
@@ -178,6 +199,7 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
             error: error.message,
             code: error.code,
             ...(error.candidates && { candidates: error.candidates }),
+            ...error.details,
           });
         }
         log("Gateway request failed", error);
@@ -206,9 +228,11 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
       publishHandshake(pluginDataDir, handshake);
       published = true;
     });
+    mailbox.startPolling(options.queuePollIntervalMs);
     let closing: Promise<void> | undefined;
     return {
       handshake,
+      mailbox,
       close() {
         return closing ??= release().catch((error: unknown) => {
           throw redact.error(error, "Gateway shutdown failed");
