@@ -2,6 +2,12 @@ import { PLUGIN_RULES_MD } from "../copy/agent-copy.js";
 import { PACKAGE_NAME, VERSION } from "../version.js";
 
 export const PLUGIN_LOGO = "assets/logo.svg";
+export const PLUGIN_README = "README.md";
+export const SUGGESTED_PROMPTS = [
+  "查看 AGY Easy Manager 网关状态和全部活跃项目",
+  "按三层渐进模式总结其他项目最近一次排查会话的结论",
+  "给指定会话排队发送任务并等待本轮完成后返回结果",
+] as const;
 export const SIDECAR_DIR = "sidecars/gateway";
 export const SIDECAR_MANIFEST = SIDECAR_DIR + "/sidecar.json";
 
@@ -22,6 +28,7 @@ export function createPluginManifests(version = VERSION) {
         logo: PLUGIN_LOGO,
         author: { name: "ONEGAYI" },
         repository: "https://github.com/ONEGAYI/agy-easy-manager",
+        suggestedPrompts: [...SUGGESTED_PROMPTS],
       }),
       "mcp_config.json": json({
         mcpServers: {

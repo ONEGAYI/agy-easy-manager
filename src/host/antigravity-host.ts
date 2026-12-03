@@ -106,7 +106,11 @@ export class RealAntigravityHost implements AntigravityHost {
       throw new Error("ANTIGRAVITY_AGENTAPI_EXE is required on Windows");
     }
     const env = { ...this.#env };
+    delete env.ANTIGRAVITY_CONVERSATION_ID;
+    delete env.ANTIGRAVITY_TRAJECTORY_ID;
+    delete env.ANTIGRAVITY_SOURCE_METADATA;
     if (options?.projectId !== undefined) env.ANTIGRAVITY_PROJECT_ID = options.projectId;
+    else delete env.ANTIGRAVITY_PROJECT_ID;
 
     let stdout: string;
     try {

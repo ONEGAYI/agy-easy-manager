@@ -52,8 +52,12 @@ agy-easy-manager/
 │   │   ├── domain.md        # 领域文档消费与布局约定
 │   │   ├── issue-tracker.md # GitHub Issues 票仓操作约定
 │   │   └── triage-labels.md # Issue 分诊五类标签映射表
-│   ├── assets/              # 文档视觉与品牌矢量素材目录
-│   │   └── hero-banner.svg # README 首屏深色品牌英雄横幅
+│   ├── images/              # README 实拍与探针视觉素材目录
+│   │   ├── architecture-flow.png        # 零侵入官方通道架构与状态边界图
+│   │   ├── hero-banner.png              # README 首屏家族海报与探针摘要
+│   │   ├── plugin-real-host-ui.png      # 隔离宿主插件详情页与 MCP 实拍
+│   │   ├── serial-dispatch-probe.png    # 跨项目排队防串线与安全删除实测图
+│   │   └── three-tier-reading-probe.png # 三层渐进阅读省流探针实测图
 │   ├── install-and-smoke.md # 本机安装与真宿主烟测指南
 │   └── research.md          # 远控网关调研与本机探针记录
 ├── GLOSSARY.md         # 领域统一术语表

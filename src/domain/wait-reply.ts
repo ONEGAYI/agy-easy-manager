@@ -5,7 +5,7 @@ import type { Directory } from "./directory.js";
 import { DomainError } from "./errors.js";
 import type { LifecycleHookEvent } from "./lifecycle-contract.js";
 import type { Envelope } from "./mailbox-contract.js";
-import { parseEnvelopeHeader, type MailboxService } from "./mailbox.js";
+import { parseEnvelopeHeaders, type MailboxService } from "./mailbox.js";
 import { iterateTranscriptTurns, type TranscriptTurn } from "./message-view.js";
 import { DEFAULT_WAIT_REPLY_SEC, waitReplyRequest, type WaitReplyResult } from "./wait-reply-contract.js";
 
@@ -221,8 +221,7 @@ export class WaitReplyCoordinator {
       const matched = new Map<string, TranscriptTurn | null>();
       for await (const turn of iterateTranscriptTurns(this.host.appDataDir, conversationId, signal)) {
         if (turn.inputKind !== "system") continue;
-        const header = parseEnvelopeHeader(turn.input);
-        if (header) {
+        for (const header of parseEnvelopeHeaders(turn.input)) {
           const key = turnKey(header);
           matched.set(key, matched.has(key) ? null : turn);
         }

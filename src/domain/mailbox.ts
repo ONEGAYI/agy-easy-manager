@@ -11,6 +11,10 @@ import { mailboxId, type Envelope, type ManageQueueAction, type SendMessageInput
 import { hasInitializedTurnPrefix } from "./message-view.js";
 
 const ENVELOPE_MARKER = "[agy-easy-manager envelope]";
+const SYSTEM_MESSAGE_PREAMBLE =
+  "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.";
+const HOST_MESSAGE_ENVELOPE_LINE =
+  /^\[Message\] (?=[^\r\n]*\btimestamp=\S+)(?=[^\r\n]*\bsender=\S+)[^\r\n]* content=\[agy-easy-manager envelope\]$/;
 const IDLE = "RUN_STATE_IDLE";
 const RUNNING = "RUN_STATE_RUNNING";
 const localDispatchOwners = new Set<string>();
@@ -31,10 +35,14 @@ export function formatEnvelopeBody({ messageId, threadId, fromConversationId, ho
   ].join("\n");
 }
 
-// 只解析消息正文开头的信封头；T6 先从可信的宿主 SYSTEM_MESSAGE 中提取正文。
-export function parseEnvelopeHeader(body: string): EnvelopeHeader | null {
-  const [marker, message, thread, sender, hop, separator, content] = body.split(/\r?\n/, 7);
-  if (marker !== ENVELOPE_MARKER || separator !== "---" || content === undefined) return null;
+function parseEnvelopeFields(lines: readonly string[], startIndex: number, endExclusive: number): EnvelopeHeader | null {
+  if (startIndex + 6 >= endExclusive) return null;
+  const message = lines[startIndex + 1];
+  const thread = lines[startIndex + 2];
+  const sender = lines[startIndex + 3];
+  const hop = lines[startIndex + 4];
+  const separator = lines[startIndex + 5];
+  if (separator !== "---") return null;
   const messageId = mailboxId.safeParse(/^messageId: (\S+)$/.exec(message)?.[1]);
   const threadId = mailboxId.safeParse(/^threadId: (\S+)$/.exec(thread)?.[1]);
   const from = /^fromConversationId: (\S+)$/.exec(sender)?.[1];
@@ -42,6 +50,36 @@ export function parseEnvelopeHeader(body: string): EnvelopeHeader | null {
   if (!messageId.success || !threadId.success
     || !from || (from !== "none" && !UUID.test(from)) || !Number.isSafeInteger(hopCount)) return null;
   return { messageId: messageId.data, threadId: threadId.data, fromConversationId: from === "none" ? null : from, hopCount };
+}
+
+// 解析裸信封正文或 Antigravity 宿主 <SYSTEM_MESSAGE> / [Message] 外层包装中的信封头。
+export function parseEnvelopeHeaders(body: string): EnvelopeHeader[] {
+  const lines = body.split(/\r?\n/);
+  if (lines[0] === ENVELOPE_MARKER) {
+    const header = parseEnvelopeFields(lines, 0, lines.length);
+    return header ? [header] : [];
+  }
+  let end = lines.length;
+  while (end > 0 && lines[end - 1].trim() === "") end--;
+  if (end < 2 || lines[end - 1] !== "</SYSTEM_MESSAGE>") return [];
+  let start = -1;
+  if (lines[0] === SYSTEM_MESSAGE_PREAMBLE && lines[1] === "" && lines[2] === "<SYSTEM_MESSAGE>") start = 3;
+  else if (lines[0] === "<SYSTEM_MESSAGE>") start = 1;
+  else return [];
+
+  const innerEnd = end - 1;
+  const headers: EnvelopeHeader[] = [];
+  for (let i = start; i + 6 < innerEnd; i++) {
+    if (!HOST_MESSAGE_ENVELOPE_LINE.test(lines[i])) continue;
+    const header = parseEnvelopeFields(lines, i, innerEnd);
+    if (header) headers.push(header);
+  }
+  return headers;
+}
+
+export function parseEnvelopeHeader(body: string): EnvelopeHeader | null {
+  const headers = parseEnvelopeHeaders(body);
+  return headers.length === 1 ? headers[0] : null;
 }
 
 function generatedId(prefix: "env" | "thr"): string {
