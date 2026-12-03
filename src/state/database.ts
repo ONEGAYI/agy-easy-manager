@@ -2,8 +2,19 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
+import { projectAliasInput, projectAliasRecord, projectIdInput, type ProjectAliasRecord } from "../domain/discovery-contract.js";
+import { DomainError } from "../domain/errors.js";
+
+export type { ProjectAliasRecord } from "../domain/discovery-contract.js";
 
 const DEFAULT_BUSY_TIMEOUT = "PRAGMA busy_timeout = 2000";
+const ALIAS_FIELDS = "alias, project_id AS projectId, created_at AS createdAt, updated_at AS updatedAt";
+
+function validatedAlias(alias: string): string {
+  const result = projectAliasInput.safeParse(alias);
+  if (!result.success) throw new DomainError("INVALID_ARGUMENT", "无效的 Project Alias");
+  return result.data;
+}
 
 function isWriteLockBusy(error: unknown): boolean {
   if (!(error instanceof Error) || !("errcode" in error) || typeof error.errcode !== "number") return false;
@@ -76,6 +87,28 @@ export class GatewayDatabase {
 
   countProjectAliases(): number {
     return Number(this.#db.prepare("SELECT count(*) AS count FROM project_aliases").get()?.count);
+  }
+
+  listProjectAliases(): ProjectAliasRecord[] {
+    return this.#db.prepare("SELECT " + ALIAS_FIELDS + " FROM project_aliases ORDER BY alias")
+      .all().map((row) => projectAliasRecord.parse(row));
+  }
+
+  setProjectAlias(alias: string, projectId: string): ProjectAliasRecord {
+    const key = validatedAlias(alias);
+    const id = projectIdInput.safeParse(projectId);
+    if (!id.success) throw new DomainError("INVALID_ARGUMENT", "无效的 projectId");
+    const now = new Date().toISOString();
+    const row = this.#db.prepare(
+      "INSERT INTO project_aliases (alias, project_id, created_at, updated_at) VALUES (?, ?, ?, ?) "
+      + "ON CONFLICT (alias) DO UPDATE SET project_id = excluded.project_id, updated_at = excluded.updated_at "
+      + "RETURNING " + ALIAS_FIELDS,
+    ).get(key, id.data, now, now);
+    return projectAliasRecord.parse(row);
+  }
+
+  removeProjectAlias(alias: string): boolean {
+    return Number(this.#db.prepare("DELETE FROM project_aliases WHERE alias = ?").run(validatedAlias(alias)).changes) > 0;
   }
 
   countQueuedEnvelopes(): number {

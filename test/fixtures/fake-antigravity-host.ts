@@ -33,10 +33,32 @@ export function createFixtureDirectories() {
 type FakeConversation = {
   id: string;
   projectId?: string;
-  metadata?: { projectId?: string };
+  metadata?: {
+    projectId?: string;
+    createTime?: string;
+    environmentId?: string;
+    parentConversationId?: string;
+    rootConversationId?: string;
+    tags?: string[];
+  };
+  annotations?: {
+    title?: string;
+    tags?: string[];
+    archived?: boolean;
+    pinned?: boolean;
+    starred?: boolean;
+    conversationGroupId?: string;
+  };
+  state?: {
+    summary?: string;
+    runState?: "RUN_STATE_IDLE" | "RUN_STATE_RUNNING" | "RUN_STATE_CANCELLING";
+    updateTime?: string;
+  };
 };
 
+type FakeWorkspace = { workspaceUris?: string[]; workspaces?: { workspaceFolderAbsoluteUri: string }[] };
 type AgentApiCall = { args: string[]; projectId?: string };
+const projectOf = (conversation: FakeConversation) => conversation.metadata?.projectId || conversation.projectId;
 
 function reply(response: ServerResponse, status: number, payload: object) {
   response.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(payload));
@@ -56,9 +78,11 @@ export async function createFakeAntigravityHost() {
     closedPendingCalls: 0,
     pageLimit: 100,
     conversations: [] as FakeConversation[],
+    workspaces: new Map<string, FakeWorkspace>(),
+    wrapGetConversation: false,
     conversationCalls: [] as Array<{ method: string; body: unknown }>,
     agentApiCalls: [] as AgentApiCall[],
-    agentApiResponse: (_call: AgentApiCall): unknown => ({ ok: true }),
+    agentApiResponse: undefined as ((call: AgentApiCall) => unknown) | undefined,
   };
 
   async function serve(request: IncomingMessage, response: ServerResponse) {
@@ -84,6 +108,13 @@ export async function createFakeAntigravityHost() {
     const method = rpc[1];
     const body = await readBody(request);
     fixture.conversationCalls.push({ method, body });
+    if (method === "GetConversation") {
+      const { conversationId } = body as { conversationId: string };
+      const conversation = fixture.conversations.find(({ id }) => id.toLowerCase() === conversationId.toLowerCase());
+      if (!conversation) reply(response, 404, { error: "Conversation not found" });
+      else reply(response, 200, fixture.wrapGetConversation ? { conversation } : conversation);
+      return;
+    }
     if (method !== "ListConversations") {
       reply(response, 404, { error: "Unknown fake ConversationService method" });
       return;
@@ -101,7 +132,17 @@ export async function createFakeAntigravityHost() {
       response.writeHead(200, { "Content-Type": "application/json" }).flushHeaders();
       return;
     }
-    const { pageSize, pageToken } = body as { pageSize?: number; pageToken?: string };
+    const { pageSize, pageToken, projectId, tags, includeArchived } = body as {
+      pageSize?: number;
+      pageToken?: string;
+      projectId?: string;
+      tags?: string[];
+      includeArchived?: boolean;
+    };
+    const conversations = fixture.conversations.filter((item) =>
+      (includeArchived || !item.annotations?.archived)
+      && (projectId === undefined || projectOf(item) === projectId)
+      && (!tags || tags.every((tag) => item.metadata?.tags?.includes(tag))));
     const offset = Number(pageToken ?? 0);
     if (fixture.listFailure === "repeated-page") {
       reply(response, 200, { conversations: fixture.conversations.slice(0, 1), nextPageToken: "repeated" });
@@ -109,8 +150,8 @@ export async function createFakeAntigravityHost() {
     }
     const end = offset + Math.min(pageSize ?? 100, fixture.pageLimit);
     reply(response, 200, {
-      conversations: fixture.conversations.slice(offset, end),
-      ...(end < fixture.conversations.length && { nextPageToken: String(end) }),
+      conversations: conversations.slice(offset, end),
+      ...(end < conversations.length && { nextPageToken: String(end) }),
     });
   }
 
@@ -140,7 +181,16 @@ export async function createFakeAntigravityHost() {
     async runAgentApi(args, options) {
       const call = { args: [...args], projectId: options?.projectId };
       fixture.agentApiCalls.push(call);
-      return fixture.agentApiResponse(call);
+      if (fixture.agentApiResponse) return fixture.agentApiResponse(call);
+      if (args[0] !== "get-conversation-metadata") return { ok: true };
+      const conversation = fixture.conversations.find(({ id }) => id === args[1]);
+      if (!conversation) throw new Error("Conversation not found");
+      const projectId = projectOf(conversation);
+      return {
+        response: { conversationMetadata: {
+          metadata: { projectId, ...fixture.workspaces.get(projectId ?? "") },
+        } },
+      };
     },
   };
 

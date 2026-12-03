@@ -3,14 +3,34 @@ import {
   CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError, ToolSchema, type CallToolResult,
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { HELP_INDEX, HELP_MANUALS, renderNextStep, TOOL_DESCRIPTIONS, type ToolName } from "../copy/agent-copy.js";
+import {
+  HELP_INDEX, HELP_MANUALS, PARAM_DESCRIPTIONS, renderNextStep, TOOL_DESCRIPTIONS, type ToolName,
+} from "../copy/agent-copy.js";
+import { conversationFilters, projectAliasInput, projectFilters, projectIdInput } from "../domain/discovery-contract.js";
+import { DomainError } from "../domain/errors.js";
+import { createTextMatcher } from "../domain/search.js";
 import { createRedactor } from "../security/redaction.js";
 import { PACKAGE_NAME, VERSION } from "../version.js";
 import type { GatewayClient } from "./gateway-client.js";
 
+const projectSearch = projectFilters.extend({
+  query: projectFilters.shape.query.describe(PARAM_DESCRIPTIONS.query),
+  matchMode: projectFilters.shape.matchMode.describe(PARAM_DESCRIPTIONS.matchMode),
+});
+
 const inputs = {
   help: z.strictObject({ tool: z.string().optional() }),
   gateway_status: z.strictObject({}),
+  list_projects: projectSearch,
+  list_conversations: conversationFilters.extend({
+    ...projectSearch.shape,
+    project: conversationFilters.shape.project.describe(PARAM_DESCRIPTIONS.project),
+  }),
+  manage_project_alias: z.strictObject({
+    action: z.enum(["list", "set", "remove"]),
+    alias: projectAliasInput.optional(),
+    projectId: projectIdInput.optional(),
+  }),
 };
 type ExposedTool = keyof typeof inputs;
 
@@ -51,6 +71,25 @@ export function createMcpServer(client: GatewayClient): Server {
     }, true);
   }
 
+  async function fromGateway(toolName: ExposedTool, operation: () => Promise<object>): Promise<CallToolResult> {
+    try {
+      return jsonResult(await operation());
+    } catch (error) {
+      if (error instanceof DomainError) {
+        if (error.code === "INVALID_ARGUMENT") return invalidArgument(toolName);
+        return jsonResult({
+          error: error.message, code: error.code, ...(error.candidates && { candidates: error.candidates }),
+        }, true);
+      }
+      return jsonResult({ error: "GATEWAY_UNAVAILABLE", code: "GATEWAY_UNAVAILABLE" }, true);
+    }
+  }
+
+  function validateRegex({ query, matchMode }: { query?: string; matchMode?: string }) {
+    // 在长正则碰到 HTTP 请求行上限之前，按同一契约给出参数错误。
+    if (query !== undefined && matchMode === "regex") createTextMatcher(query, matchMode);
+  }
+
   // SDK 校验 MCP 信封；各工具自己校验参数，保留固定的错误结构和 nextStep。
   server.setRequestHandler(callToolEnvelope, async ({ params }): Promise<CallToolResult> => {
     const args = params.arguments ?? {};
@@ -65,11 +104,44 @@ export function createMcpServer(client: GatewayClient): Server {
       }
       case "gateway_status": {
         if (!inputs.gateway_status.safeParse(args).success) return invalidArgument("gateway_status");
-        try {
-          return jsonResult(await client.getStatus());
-        } catch {
-          return jsonResult({ error: "GATEWAY_UNAVAILABLE", code: "GATEWAY_UNAVAILABLE" }, true);
+        return fromGateway("gateway_status", () => client.getStatus());
+      }
+      case "list_projects": {
+        const parsed = inputs.list_projects.safeParse(args);
+        if (!parsed.success) return invalidArgument("list_projects");
+        return fromGateway("list_projects", async () => {
+          validateRegex(parsed.data);
+          return { ...await client.listProjects(parsed.data), nextStep: renderNextStep("list_projects") };
+        });
+      }
+      case "list_conversations": {
+        const parsed = inputs.list_conversations.safeParse(args);
+        if (!parsed.success) return invalidArgument("list_conversations");
+        return fromGateway("list_conversations", async () => {
+          validateRegex(parsed.data);
+          const { conversations, nextPageToken } = await client.listConversations(parsed.data);
+          return {
+            conversations,
+            ...(nextPageToken && { nextPageToken }),
+            nextStep: nextPageToken ? renderNextStep("list_conversations_next_page", { nextPageToken })
+              : renderNextStep("list_conversations_last_page"),
+          };
+        });
+      }
+      case "manage_project_alias": {
+        const parsed = inputs.manage_project_alias.safeParse(args);
+        if (!parsed.success) return invalidArgument("manage_project_alias");
+        const { action, alias, projectId } = parsed.data;
+        if (action === "list" && alias === undefined && projectId === undefined) {
+          return fromGateway("manage_project_alias", () => client.manageProjectAlias({ action }));
         }
+        if (action === "set" && alias !== undefined && projectId !== undefined) {
+          return fromGateway("manage_project_alias", () => client.manageProjectAlias({ action, alias, projectId }));
+        }
+        if (action === "remove" && alias !== undefined && projectId === undefined) {
+          return fromGateway("manage_project_alias", () => client.manageProjectAlias({ action, alias }));
+        }
+        return invalidArgument("manage_project_alias");
       }
       default:
         throw new McpError(ErrorCode.InvalidParams, "Unknown tool");

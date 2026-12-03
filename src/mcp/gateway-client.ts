@@ -1,34 +1,74 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { z } from "zod";
+import {
+  conversationListing, projectAliasRecord, projectSummary,
+  type ConversationFilters, type ProjectAliasAction, type ProjectFilters,
+} from "../domain/discovery-contract.js";
+import { DomainError, domainErrorCodes } from "../domain/errors.js";
 import { readHandshake, type GatewayHandshake } from "../gateway/handshake.js";
 import { gatewayStatusSchema, type GatewayStatus } from "../gateway/status.js";
-import { LoopbackTransportError, requestLoopbackJson } from "../security/loopback-http.js";
+import { LoopbackTransportError, requestLoopbackJson, type LoopbackMethod } from "../security/loopback-http.js";
 import { createRedactor } from "../security/redaction.js";
 
 class RetryHandshake extends Error {}
+
+const gatewayBusinessStatuses = [400, 404, 409, 413, 503];
+const gatewayError = z.object({
+  error: z.string(),
+  code: z.enum(domainErrorCodes),
+  candidates: z.array(z.record(z.string(), z.unknown())).optional(),
+});
+const projectsResult = z.object({ projects: z.array(projectSummary) });
+const aliasListResult = z.object({ aliases: z.array(projectAliasRecord) });
+const aliasSetResult = z.object({ alias: projectAliasRecord });
+const aliasRemoveResult = z.object({ removed: z.boolean() });
+
+type JsonRequest<T> = { schema: z.ZodType<T>; method?: LoopbackMethod; body?: object; label?: string };
 
 function sameConnection(a: GatewayHandshake, b: GatewayHandshake): boolean {
   return a.host === b.host && a.port === b.port && a.token === b.token;
 }
 
-async function requestStatus(connection: GatewayHandshake): Promise<GatewayStatus> {
+function withQuery(path: string, filters: ProjectFilters | ConversationFilters): string {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(filters)) {
+    if (value !== undefined) params.set(key, Array.isArray(value) ? JSON.stringify(value) : String(value));
+  }
+  return params.size ? path + "?" + params.toString() : path;
+}
+
+async function send<T>(connection: GatewayHandshake, target: string, options: JsonRequest<T>, redact: ReturnType<typeof createRedactor>): Promise<T> {
+  const { schema, method = "GET", body, label = "Gateway" } = options;
   let response: Awaited<ReturnType<typeof requestLoopbackJson>>;
   try {
-    response = await requestLoopbackJson(new URL(`http://${connection.host}:${connection.port}/v1/status`), {
-      headers: { Authorization: `Bearer ${connection.token}` },
-      // 留出 LS 健康探测与有限分页的总时间。
+    response = await requestLoopbackJson(new URL(`http://${connection.host}:${connection.port}`), {
+      method,
+      // 保留原始路径段，例如合法别名 "." / ".."，不让 URL 解析执行路径折叠。
+      requestTarget: target,
+      headers: {
+        Authorization: `Bearer ${connection.token}`,
+        ...(body !== undefined && { "Content-Type": "application/json" }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      jsonErrorStatuses: gatewayBusinessStatuses,
       timeoutMs: 30_000,
     });
   } catch (error) {
     if (error instanceof LoopbackTransportError) throw new RetryHandshake("Gateway connection failed");
-    throw new Error("Invalid Gateway status response");
+    throw new Error(`Invalid ${label} response`);
   }
   if (!response.ok) {
     if (response.status === 401) throw new RetryHandshake("Gateway token rejected");
-    throw new Error(`Gateway status HTTP ${response.status}`);
+    const parsed = gatewayError.safeParse(response.body);
+    if (parsed.success) {
+      const { error, code, candidates } = JSON.parse(redact.json(parsed.data)) as z.infer<typeof gatewayError>;
+      throw new DomainError(code, error, candidates);
+    }
+    throw new Error(`${label} HTTP ${response.status}`);
   }
 
-  const result = gatewayStatusSchema.safeParse(response.body);
-  if (!result.success) throw new Error("Invalid Gateway status response");
+  const result = schema.safeParse(response.body);
+  if (!result.success) throw new Error(`Invalid ${label} response`);
   return result.data;
 }
 
@@ -63,22 +103,42 @@ export class GatewayClient {
     }
   }
 
-  async getStatus(): Promise<GatewayStatus> {
+  async requestJson<T>(target: string, options: JsonRequest<T>): Promise<T> {
     try {
       const used = this.#connection ?? await this.#waitForHandshake();
       if (!used) throw new Error("Gateway handshake unavailable or invalid");
       this.#connection ??= used;
       try {
-        return await requestStatus(used);
+        return await send(used, target, options, this.#redact);
       } catch (error) {
         if (!(error instanceof RetryHandshake)) throw error;
         const latest = await this.#waitForHandshake(used);
         if (!latest) throw error;
         this.#connection = latest;
-        return await requestStatus(latest);
+        return await send(latest, target, options, this.#redact);
       }
     } catch (error) {
-      throw this.#redact.error(error, "Gateway status unavailable");
+      if (error instanceof DomainError) throw error;
+      throw this.#redact.error(error, (options.label ?? "Gateway") + " unavailable");
     }
+  }
+
+  getStatus(): Promise<GatewayStatus> {
+    return this.requestJson("/v1/status", { schema: gatewayStatusSchema, label: "Gateway status" });
+  }
+
+  listProjects(filters: ProjectFilters = {}) {
+    return this.requestJson(withQuery("/v1/projects", filters), { schema: projectsResult });
+  }
+
+  listConversations(filters: ConversationFilters = {}) {
+    return this.requestJson(withQuery("/v1/conversations", filters), { schema: conversationListing });
+  }
+
+  manageProjectAlias(action: ProjectAliasAction) {
+    if (action.action === "list") return this.requestJson("/v1/project-aliases", { schema: aliasListResult });
+    const path = "/v1/project-aliases/" + encodeURIComponent(action.alias);
+    if (action.action === "remove") return this.requestJson(path, { method: "DELETE", schema: aliasRemoveResult });
+    return this.requestJson(path, { method: "PUT", body: { projectId: action.projectId }, schema: aliasSetResult });
   }
 }

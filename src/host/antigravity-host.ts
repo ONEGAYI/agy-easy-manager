@@ -10,10 +10,18 @@ const exec = promisify(execFile);
 const HEALTH_TIMEOUT_MS = 750;
 const RPC_TIMEOUT_MS = 1_250;
 
+type AgentApiOptions = { projectId?: string; signal?: AbortSignal };
+
+export class ConversationServiceHttpError extends Error {
+  constructor(readonly status: number) {
+    super("ConversationService request failed: HTTP " + status);
+  }
+}
+
 export interface AntigravityHost {
   checkHealth(signal?: AbortSignal): Promise<{ ok: boolean; instanceId?: string; status?: string }>;
   callConversationService<TReq, TRes>(method: string, body: TReq, signal?: AbortSignal): Promise<TRes>;
-  runAgentApi(args: string[], options?: { projectId?: string }): Promise<unknown>;
+  runAgentApi(args: string[], options?: AgentApiOptions): Promise<unknown>;
   readonly appDataDir: string;
 }
 
@@ -70,14 +78,15 @@ export class RealAntigravityHost implements AntigravityHost {
         timeoutMs: RPC_TIMEOUT_MS,
         signal,
       });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (!response.ok) throw new ConversationServiceHttpError(response.status);
       return response.body as TRes;
     } catch (error) {
+      if (error instanceof ConversationServiceHttpError) throw error;
       throw this.#redact.error(error, "ConversationService request failed");
     }
   }
 
-  async runAgentApi(args: string[], options?: { projectId?: string }): Promise<unknown> {
+  async runAgentApi(args: string[], options?: AgentApiOptions): Promise<unknown> {
     const executable = this.#env.ANTIGRAVITY_AGENTAPI_EXE;
     if (!executable && process.platform === "win32") {
       throw new Error("ANTIGRAVITY_AGENTAPI_EXE is required on Windows");
@@ -92,6 +101,7 @@ export class RealAntigravityHost implements AntigravityHost {
         encoding: "utf8",
         windowsHide: true,
         timeout: 10_000,
+        signal: options?.signal,
       }));
     } catch {
       // execFile 的异常包括命令参数和 stderr，均不透出。

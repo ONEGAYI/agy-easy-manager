@@ -1,5 +1,7 @@
 import { once } from "node:events";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { Directory } from "../domain/directory.js";
+import { DomainError, type DomainErrorCode } from "../domain/errors.js";
 import type { AntigravityHost } from "../host/antigravity-host.js";
 import { isLoopbackAuthority } from "../security/loopback.js";
 import { createRedactor } from "../security/redaction.js";
@@ -7,10 +9,19 @@ import { GatewayDatabase } from "../state/database.js";
 import { VERSION } from "../version.js";
 import { issueGatewayToken, TokenRegistry, type ScopedToken } from "./auth.js";
 import { publishHandshake, removeOwnedHandshake, type GatewayHandshake } from "./handshake.js";
+import { discoveryRoutes } from "./routes/discovery.js";
+import { hasBody, RequestBodyTooLarge, type HttpRoute } from "./routes/http.js";
 import { readProjectStatus, type GatewayStatus } from "./status.js";
 
 const GATEWAY_HOST = "127.0.0.1";
 const HANDSHAKE_CLEANUP_RETRY = { timeoutMs: 1_000, retryDelayMs: 25 };
+const DOMAIN_STATUS: Record<DomainErrorCode, number> = {
+  INVALID_ARGUMENT: 400,
+  NOT_FOUND: 404,
+  AMBIGUOUS_PROJECT: 409,
+  AMBIGUOUS_CONVERSATION: 409,
+  GATEWAY_UNAVAILABLE: 503,
+};
 
 export type GatewayOptions = {
   pluginDataDir: string;
@@ -70,6 +81,26 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
     const database = db = new GatewayDatabase(pluginDataDir);
     const started = performance.now();
     const uptimeSec = () => Math.floor((performance.now() - started) / 1_000);
+    const directory = new Directory(host, database, {
+      signal: probes.signal,
+      onWorkspaceError: (error) => log("Antigravity workspace discovery failed", error),
+    });
+    const routes: HttpRoute[] = [
+      { path: "/healthz", method: "GET", run: () => ({ status: "ok", version: VERSION, uptimeSec: uptimeSec() }) },
+      { path: "/v1/status", method: "GET", scope: "read", async run({ signal }): Promise<GatewayStatus> {
+        const projectStatus = await readProjectStatus(host, (error) => log("Antigravity LS status failed", error), {
+          signal,
+          onWarning: (message) => log("Antigravity LS status warning", message),
+        });
+        signal.throwIfAborted();
+        return {
+          version: VERSION, uptimeSec: uptimeSec(), ...projectStatus,
+          queuedEnvelopeCount: database.countQueuedEnvelopes(),
+          activeWaiters: 0,
+        };
+      } },
+      ...discoveryRoutes(directory, database),
+    ];
 
     function sendJson(response: ServerResponse, code: number, payload: object) {
       response.writeHead(code, {
@@ -85,52 +116,62 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
         return sendJson(response, 403, { error: "Forbidden" });
       }
 
-      const path = request.url?.split("?", 1)[0];
-      if (path !== "/healthz" && path !== "/v1/status") {
+      const target = request.url ?? "";
+      const [path] = target.split("?", 1);
+      const candidates = routes.flatMap((route) => {
+        const match = typeof route.path === "string" ? (route.path === path ? [] : null) : route.path.exec(path)?.slice(1);
+        return match ? [{ route, captures: match }] : [];
+      });
+      if (candidates.length === 0) {
         return sendJson(response, 404, { error: "Not Found" });
       }
-      if (request.method === "GET" && (headers["transfer-encoding"] !== undefined
-        || headers["content-length"]?.some((length) => length !== "0"))) {
+      if (request.method === "GET" && hasBody(request)) {
         response.setHeader("Connection", "close");
         return sendJson(response, 400, { error: "Bad Request" });
       }
-      if (path === "/v1/status") {
+      const matched = candidates.find(({ route }) => route.method === request.method);
+      const { scope } = (matched ?? candidates[0]).route;
+      if (scope) {
         const authorization = headers.authorization?.length === 1 ? headers.authorization[0] : undefined;
-        const access = tokens.authorize(authorization, "read");
+        const access = tokens.authorize(authorization, scope);
+        if (access !== "allowed" && hasBody(request)) response.setHeader("Connection", "close");
         if (access === "unauthorized") {
           response.setHeader("WWW-Authenticate", "Bearer");
           return sendJson(response, 401, { error: "Unauthorized" });
         }
         if (access === "forbidden") return sendJson(response, 403, { error: "Forbidden" });
       }
-      if (request.method !== "GET") {
-        response.setHeader("Allow", "GET");
+      if (!matched) {
+        if (hasBody(request)) response.setHeader("Connection", "close");
+        response.setHeader("Allow", candidates.map(({ route }) => route.method).join(", "));
         return sendJson(response, 405, { error: "Method Not Allowed" });
       }
-      if (path === "/healthz") {
-        return sendJson(response, 200, { status: "ok", version: VERSION, uptimeSec: uptimeSec() });
-      }
-
-      const projectStatus = await readProjectStatus(host, (error) => log("Antigravity LS status failed", error), {
+      const payload = await matched.route.run({
+        request,
+        response,
+        query: new URLSearchParams(target.slice(path.length + 1)),
+        captures: matched.captures,
         signal: probes.signal,
-        onWarning: (message) => log("Antigravity LS status warning", message),
       });
       if (probes.signal.aborted || response.destroyed) return response.destroy();
-      const status: GatewayStatus = {
-        version: VERSION,
-        uptimeSec: uptimeSec(),
-        ...projectStatus,
-        queuedEnvelopeCount: database.countQueuedEnvelopes(),
-        activeWaiters: 0,
-      };
-      return sendJson(response, 200, status);
+      return sendJson(response, 200, payload);
     }
 
     function dispatch(request: IncomingMessage, response: ServerResponse) {
       void handle(request, response).catch((error: unknown) => {
+        if (probes.signal.aborted || response.destroyed || response.headersSent) return response.destroy();
+        if (error instanceof DomainError) {
+          if (error instanceof RequestBodyTooLarge || (hasBody(request) && !request.readableEnded)) {
+            response.setHeader("Connection", "close");
+          }
+          return sendJson(response, error instanceof RequestBodyTooLarge ? 413 : DOMAIN_STATUS[error.code], {
+            error: error.message,
+            code: error.code,
+            ...(error.candidates && { candidates: error.candidates }),
+          });
+        }
         log("Gateway request failed", error);
-        if (!response.destroyed && !response.headersSent) sendJson(response, 500, { error: "Internal Server Error" });
-        else response.destroy();
+        return sendJson(response, 500, { error: "Internal Server Error" });
       });
     }
     server = createServer({ requireHostHeader: false, maxHeaderSize: 16_384 }, dispatch);

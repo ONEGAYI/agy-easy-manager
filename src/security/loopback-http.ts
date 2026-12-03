@@ -4,30 +4,38 @@ import { isLoopbackAuthority } from "./loopback.js";
 
 // 不使用可能启用了环境代理的 globalAgent。localhost 也不交给系统解析。
 const directAgent = new Agent();
+const MAX_ERROR_BODY_BYTES = 2 * 1024 * 1024;
 const lookupLocalhost: LookupFunction = (_name, { all, family }, callback) => {
   if (all) return callback(null, [{ address: "127.0.0.1", family: 4 }, { address: "::1", family: 6 }]);
   if (family === 6) return callback(null, "::1", 6);
   callback(null, "127.0.0.1", 4);
 };
 
+export type LoopbackMethod = "GET" | "POST" | "PUT" | "DELETE";
+
 type RequestOptions = {
-  method?: "GET" | "POST";
+  method?: LoopbackMethod;
+  requestTarget?: string;
   headers?: Record<string, string>;
   body?: string;
+  jsonErrorStatuses?: readonly number[];
   timeoutMs: number;
   signal?: AbortSignal;
 };
 
-type JsonResponse = { ok: true; body: unknown } | { ok: false; status: number };
+type JsonResponse = { ok: true; body: unknown } | { ok: false; status: number; body?: unknown };
 
 export class LoopbackTransportError extends Error {}
 
 export async function requestLoopbackJson(
   url: URL,
-  { method = "GET", headers, body, timeoutMs, signal }: RequestOptions,
+  { method = "GET", requestTarget, headers, body, jsonErrorStatuses, timeoutMs, signal }: RequestOptions,
 ): Promise<JsonResponse> {
   if (url.protocol !== "http:" || !isLoopbackAuthority(url.host) || url.username || url.password) {
     throw new Error("An HTTP loopback URL without credentials is required");
+  }
+  if (requestTarget !== undefined && (!/^\/(?!\/)/.test(requestTarget) || /[#\x00-\x20\x7f]/.test(requestTarget))) {
+    throw new Error("An origin-relative HTTP request target is required");
   }
   const timeout = AbortSignal.timeout(timeoutMs);
   const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -40,25 +48,37 @@ export async function requestLoopbackJson(
         agent: directAgent,
         lookup: lookupLocalhost,
         method,
+        ...(requestTarget !== undefined && { path: requestTarget }),
         headers: { ...headers, ...(body !== undefined && { "Content-Length": Buffer.byteLength(body) }) },
         signal: deadline,
       }, (response) => {
         response.on("error", fail);
         const status = response.statusCode!;
-        // 3xx 和其他错误一样只返回状态码，不跟随跳转、不读取错误正文。
-        if (status < 200 || status >= 300) {
+        const ok = status >= 200 && status < 300;
+        // 不跟随重定向；仅显式指定的本地 Gateway 业务错误可以读取有界 JSON。
+        if (!ok && (status < 400 || !jsonErrorStatuses?.includes(status))) {
           resolve({ ok: false, status });
           response.destroy();
           return;
         }
         let text = "";
+        let bytes = 0;
         response.setEncoding("utf8");
-        response.on("data", (chunk: string) => { text += chunk; });
+        response.on("data", (chunk: string) => {
+          if (!ok && (bytes += Buffer.byteLength(chunk)) > MAX_ERROR_BODY_BYTES) {
+            resolve({ ok: false, status });
+            response.destroy();
+          } else {
+            text += chunk;
+          }
+        });
         response.on("end", () => {
           try {
-            resolve({ ok: true, body: JSON.parse(text) as unknown });
+            const payload = JSON.parse(text) as unknown;
+            resolve(ok ? { ok: true, body: payload } : { ok: false, status, body: payload });
           } catch {
-            reject(new Error("Invalid loopback HTTP JSON response"));
+            if (ok) reject(new Error("Invalid loopback HTTP JSON response"));
+            else resolve({ ok: false, status });
           }
         });
       });
