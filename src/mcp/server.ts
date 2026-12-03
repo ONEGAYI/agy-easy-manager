@@ -8,6 +8,7 @@ import {
 } from "../copy/agent-copy.js";
 import { conversationFilters, projectAliasInput, projectFilters, projectIdInput } from "../domain/discovery-contract.js";
 import { DomainError } from "../domain/errors.js";
+import { createConversationInput, deleteConversationInput, updateConversationInput } from "../domain/lifecycle-contract.js";
 import { messageViewInput } from "../domain/message-view.js";
 import { createTextMatcher } from "../domain/search.js";
 import { createRedactor } from "../security/redaction.js";
@@ -32,6 +33,16 @@ const inputs = {
     mode: messageViewInput.shape.mode.describe(PARAM_DESCRIPTIONS["read_conversation_messages.mode"]),
     query: messageViewInput.shape.query.describe(PARAM_DESCRIPTIONS.query),
     matchMode: messageViewInput.shape.matchMode.describe(PARAM_DESCRIPTIONS.matchMode),
+  }),
+  create_conversation: createConversationInput.extend({
+    project: createConversationInput.shape.project.describe(PARAM_DESCRIPTIONS.project),
+    model: createConversationInput.shape.model.describe(PARAM_DESCRIPTIONS.model),
+  }),
+  update_conversation: updateConversationInput.safeExtend({
+    conversation: updateConversationInput.shape.conversation.describe(PARAM_DESCRIPTIONS.conversation),
+  }),
+  delete_conversation: deleteConversationInput.extend({
+    confirmToken: deleteConversationInput.shape.confirmToken.describe(PARAM_DESCRIPTIONS.confirmToken),
   }),
   manage_project_alias: z.strictObject({
     action: z.enum(["list", "set", "remove"]),
@@ -70,9 +81,9 @@ export function createMcpServer(client: GatewayClient): Server {
     };
   }
 
-  function invalidArgument(toolName: ExposedTool): CallToolResult {
+  function invalidArgument(toolName: ExposedTool, message = "参数无效"): CallToolResult {
     return jsonResult({
-      error: "参数无效",
+      error: message,
       code: "INVALID_ARGUMENT",
       nextStep: renderNextStep("invalid_argument", { toolName }),
     }, true);
@@ -83,7 +94,9 @@ export function createMcpServer(client: GatewayClient): Server {
       return jsonResult(await operation());
     } catch (error) {
       if (error instanceof DomainError) {
-        if (error.code === "INVALID_ARGUMENT") return invalidArgument(toolName);
+        if (error.code === "INVALID_ARGUMENT") {
+          return invalidArgument(toolName, toolName === "create_conversation" ? error.message : undefined);
+        }
         return jsonResult({
           error: error.message, code: error.code, ...(error.candidates && { candidates: error.candidates }),
         }, true);
@@ -154,6 +167,21 @@ export function createMcpServer(client: GatewayClient): Server {
           return fromGateway("manage_project_alias", () => client.manageProjectAlias({ action, alias }));
         }
         return invalidArgument("manage_project_alias");
+      }
+      case "create_conversation": {
+        const parsed = inputs.create_conversation.safeParse(args);
+        if (!parsed.success) return invalidArgument("create_conversation");
+        return fromGateway("create_conversation", () => client.createConversation(parsed.data));
+      }
+      case "update_conversation": {
+        const parsed = inputs.update_conversation.safeParse(args);
+        if (!parsed.success) return invalidArgument("update_conversation");
+        return fromGateway("update_conversation", () => client.updateConversation(parsed.data));
+      }
+      case "delete_conversation": {
+        const parsed = inputs.delete_conversation.safeParse(args);
+        if (!parsed.success) return invalidArgument("delete_conversation");
+        return fromGateway("delete_conversation", () => client.deleteConversation(parsed.data));
       }
       default:
         throw new McpError(ErrorCode.InvalidParams, "Unknown tool");

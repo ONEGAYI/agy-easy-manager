@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -59,6 +60,7 @@ type FakeConversation = {
 type FakeWorkspace = { workspaceUris?: string[]; workspaces?: { workspaceFolderAbsoluteUri: string }[] };
 type AgentApiCall = { args: string[]; projectId?: string };
 const projectOf = (conversation: FakeConversation) => conversation.metadata?.projectId || conversation.projectId;
+const models = ["flash_lite", "flash", "pro", "gemini-3.5-flash-lite", "gemini-4-hydrogen-tiered-high"];
 
 function reply(response: ServerResponse, status: number, payload: object) {
   response.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(payload));
@@ -80,6 +82,7 @@ export async function createFakeAntigravityHost() {
     conversations: [] as FakeConversation[],
     workspaces: new Map<string, FakeWorkspace>(),
     wrapGetConversation: false,
+    deleteFailureIds: new Set<string>(),
     conversationCalls: [] as Array<{ method: string; body: unknown }>,
     agentApiCalls: [] as AgentApiCall[],
     agentApiResponse: undefined as ((call: AgentApiCall) => unknown) | undefined,
@@ -113,6 +116,57 @@ export async function createFakeAntigravityHost() {
       const conversation = fixture.conversations.find(({ id }) => id.toLowerCase() === conversationId.toLowerCase());
       if (!conversation) reply(response, 404, { error: "Conversation not found" });
       else reply(response, 200, fixture.wrapGetConversation ? { conversation } : conversation);
+      return;
+    }
+    if (method === "CreateConversation") {
+      const { projectId, model = "flash", title, tags, prompt } = body as {
+        projectId?: string; model?: string; title?: string; tags?: string[]; prompt?: { text: string }[];
+      };
+      if (!models.includes(model)) {
+        reply(response, 400, {
+          code: "invalid_argument", message: `Invalid model: ${model}. Available models: ${models.join(", ")} (${FAKE_CSRF_TOKEN})`,
+          details: ["private diagnostic"],
+        });
+        return;
+      }
+      if (projectId !== undefined && !fixture.workspaces.has(projectId)
+        && !fixture.conversations.some((conversation) => projectOf(conversation) === projectId)) {
+        reply(response, 404, { code: "not_found", message: "Project not found" });
+        return;
+      }
+      const conversation: FakeConversation = {
+        id: randomUUID(),
+        metadata: { projectId: projectId ?? "outside-of-project", tags },
+        annotations: { title },
+        state: { runState: prompt?.length ? "RUN_STATE_RUNNING" : "RUN_STATE_IDLE" },
+      };
+      fixture.conversations.push(conversation);
+      reply(response, 200, { conversation });
+      return;
+    }
+    if (method === "UpdateConversation") {
+      const { conversationId, annotations } = body as {
+        conversationId: string; annotations: NonNullable<FakeConversation["annotations"]>;
+      };
+      const conversation = fixture.conversations.find(({ id }) => id.toLowerCase() === conversationId.toLowerCase());
+      if (!conversation) {
+        reply(response, 404, { code: "not_found", message: "Conversation not found" });
+        return;
+      }
+      conversation.annotations = { ...conversation.annotations, ...annotations };
+      if (annotations.conversationGroupId === "") delete conversation.annotations.conversationGroupId;
+      reply(response, 200, { conversation });
+      return;
+    }
+    if (method === "DeleteConversation") {
+      const { conversationId } = body as { conversationId: string };
+      const index = fixture.conversations.findIndex(({ id }) => id.toLowerCase() === conversationId.toLowerCase());
+      if (index < 0) reply(response, 404, { code: "not_found", message: "Conversation not found" });
+      else if (fixture.deleteFailureIds.has(conversationId)) reply(response, 503, { error: FAKE_CSRF_TOKEN });
+      else {
+        fixture.conversations.splice(index, 1);
+        reply(response, 200, {});
+      }
       return;
     }
     if (method !== "ListConversations") {

@@ -1,10 +1,13 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import {
-  conversationListing, projectAliasRecord, projectSummary,
+  conversationListing, conversationSummary, projectAliasRecord, projectSummary,
   type ConversationFilters, type ProjectAliasAction, type ProjectFilters,
 } from "../domain/discovery-contract.js";
 import { DomainError, domainErrorCodes } from "../domain/errors.js";
+import {
+  deleteConversationResult, type CreateConversationInput, type DeleteConversationInput, type UpdateConversationInput,
+} from "../domain/lifecycle-contract.js";
 import { messageViewResults, type MessageView, type MessageViewInput } from "../domain/message-view.js";
 import { readHandshake, type GatewayHandshake } from "../gateway/handshake.js";
 import { gatewayStatusSchema, type GatewayStatus } from "../gateway/status.js";
@@ -12,8 +15,9 @@ import { LoopbackTransportError, requestLoopbackJson, type LoopbackMethod } from
 import { createRedactor } from "../security/redaction.js";
 
 class RetryHandshake extends Error {}
+class WriteOutcomeUnknown extends Error {}
 
-const gatewayBusinessStatuses = [400, 404, 409, 413, 503];
+const gatewayBusinessStatuses = [400, 404, 409, 410, 413, 503];
 const gatewayError = z.object({
   error: z.string(),
   code: z.enum(domainErrorCodes),
@@ -24,7 +28,9 @@ const aliasListResult = z.object({ aliases: z.array(projectAliasRecord) });
 const aliasSetResult = z.object({ alias: projectAliasRecord });
 const aliasRemoveResult = z.object({ removed: z.boolean() });
 
-type JsonRequest<T> = { schema: z.ZodType<T>; method?: LoopbackMethod; body?: object; label?: string };
+type JsonRequest<T> = {
+  schema: z.ZodType<T>; method?: LoopbackMethod; body?: object; label?: string; retryAfterDisconnect?: boolean;
+};
 
 function sameConnection(a: GatewayHandshake, b: GatewayHandshake): boolean {
   return a.host === b.host && a.port === b.port && a.token === b.token;
@@ -55,7 +61,11 @@ async function send<T>(connection: GatewayHandshake, target: string, options: Js
       timeoutMs: 30_000,
     });
   } catch (error) {
-    if (error instanceof LoopbackTransportError) throw new RetryHandshake("Gateway connection failed");
+    if (error instanceof LoopbackTransportError) {
+      // 断线不意味着 Gateway 未执行写入；401 则一定发生在业务处理之前。
+      if (options.retryAfterDisconnect === false) throw new WriteOutcomeUnknown("Gateway disconnected before confirming the write result");
+      throw new RetryHandshake("Gateway connection failed");
+    }
     throw new Error(`Invalid ${label} response`);
   }
   if (!response.ok) {
@@ -105,18 +115,26 @@ export class GatewayClient {
   }
 
   async requestJson<T>(target: string, options: JsonRequest<T>): Promise<T> {
+    const attempt = async (connection: GatewayHandshake) => {
+      try {
+        return await send(connection, target, options, this.#redact);
+      } catch (error) {
+        if (error instanceof WriteOutcomeUnknown && this.#connection === connection) this.#connection = undefined;
+        throw error;
+      }
+    };
     try {
       const used = this.#connection ?? await this.#waitForHandshake();
       if (!used) throw new Error("Gateway handshake unavailable or invalid");
       this.#connection ??= used;
       try {
-        return await send(used, target, options, this.#redact);
+        return await attempt(used);
       } catch (error) {
         if (!(error instanceof RetryHandshake)) throw error;
         const latest = await this.#waitForHandshake(used);
         if (!latest) throw error;
         this.#connection = latest;
-        return await send(latest, target, options, this.#redact);
+        return await attempt(latest);
       }
     } catch (error) {
       if (error instanceof DomainError) throw error;
@@ -140,6 +158,18 @@ export class GatewayClient {
     return this.requestJson<MessageView>("/v1/messages/read", {
       method: "POST", body: params, schema: messageViewResults[params.mode ?? "outline"],
     });
+  }
+
+  createConversation(body: CreateConversationInput) {
+    return this.requestJson("/v1/conversations", { method: "POST", schema: conversationSummary, body, retryAfterDisconnect: false });
+  }
+
+  updateConversation(body: UpdateConversationInput) {
+    return this.requestJson("/v1/conversations/annotations", { method: "PUT", schema: conversationSummary, body, retryAfterDisconnect: false });
+  }
+
+  deleteConversation(body: DeleteConversationInput) {
+    return this.requestJson("/v1/conversations/delete", { method: "POST", schema: deleteConversationResult, body, retryAfterDisconnect: false });
   }
 
   manageProjectAlias(action: ProjectAliasAction) {

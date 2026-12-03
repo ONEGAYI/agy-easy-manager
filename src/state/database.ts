@@ -10,6 +10,14 @@ export type { ProjectAliasRecord } from "../domain/discovery-contract.js";
 const DEFAULT_BUSY_TIMEOUT = "PRAGMA busy_timeout = 2000";
 const ALIAS_FIELDS = "alias, project_id AS projectId, created_at AS createdAt, updated_at AS updatedAt";
 
+type DryRunTokenLookup = { tokenHash: string; now: string };
+type AuditLogInput = { action: string; actorConversationId?: string; targetIds: readonly string[]; detail: Record<string, unknown> };
+type AuditLog = Omit<AuditLogInput, "actorConversationId"> & { id: number; actorConversationId: string | null; createdAt: string };
+
+function consumedDryRunToken(): DomainError {
+  return new DomainError("DRY_RUN_TOKEN_CONSUMED", "确认令牌已使用");
+}
+
 function validatedAlias(alias: string): string {
   const result = projectAliasInput.safeParse(alias);
   if (!result.success) throw new DomainError("INVALID_ARGUMENT", "无效的 Project Alias");
@@ -113,6 +121,64 @@ export class GatewayDatabase {
 
   countQueuedEnvelopes(): number {
     return Number(this.#db.prepare("SELECT count(*) AS count FROM envelopes WHERE status = 'queued'").get()?.count);
+  }
+
+  createDryRunToken({ tokenHash, targetIds, targetSetHash, expiresAt, now = new Date().toISOString() }: {
+    tokenHash: string; targetIds: readonly string[]; targetSetHash: string; expiresAt: string; now?: string;
+  }): void {
+    this.withWriteLock(() => {
+      this.#db.prepare("DELETE FROM dry_run_tokens WHERE expires_at <= ?").run(now);
+      this.#db.prepare(
+        "INSERT INTO dry_run_tokens (token_hash, target_ids_json, target_set_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
+      ).run(tokenHash, JSON.stringify(targetIds), targetSetHash, expiresAt, now);
+    });
+  }
+
+  #activeDryRunToken({ tokenHash, now }: DryRunTokenLookup) {
+    const row = this.#db.prepare(
+      "SELECT target_set_hash, expires_at, consumed_at FROM dry_run_tokens WHERE token_hash = ?",
+    ).get(tokenHash);
+    if (!row) throw new DomainError("DRY_RUN_TOKEN_NOT_FOUND", "未找到确认令牌");
+    if (String(row.expires_at) <= now) throw new DomainError("DRY_RUN_TOKEN_EXPIRED", "确认令牌已过期");
+    if (row.consumed_at !== null) throw consumedDryRunToken();
+    return row;
+  }
+
+  assertDryRunTokenUsable(input: DryRunTokenLookup): void {
+    this.#activeDryRunToken(input);
+  }
+
+  consumeDryRunToken({ tokenHash, targetSetHash, now }: DryRunTokenLookup & { targetSetHash: string }): void {
+    this.withWriteLock(() => {
+      const row = this.#activeDryRunToken({ tokenHash, now });
+      if (row.target_set_hash !== targetSetHash) {
+        throw new DomainError("DRY_RUN_TARGET_MISMATCH", "确认目标与预演目标集合不一致");
+      }
+      const { changes } = this.#db.prepare(
+        "UPDATE dry_run_tokens SET consumed_at = ? WHERE token_hash = ? AND consumed_at IS NULL",
+      ).run(now, tokenHash);
+      if (Number(changes) !== 1) throw consumedDryRunToken();
+    });
+  }
+
+  appendAuditLog({ action, actorConversationId, targetIds, detail }: AuditLogInput): void {
+    this.#db.prepare(
+      "INSERT INTO audit_logs (action, actor_conversation_id, target_ids_json, detail_json, created_at) VALUES (?, ?, ?, ?, ?)",
+    ).run(action, actorConversationId ?? null, JSON.stringify(targetIds), JSON.stringify(detail), new Date().toISOString());
+  }
+
+  listAuditLogs({ action, limit = 100 }: { action?: string; limit?: number } = {}): AuditLog[] {
+    if (!Number.isSafeInteger(limit) || limit < 0) throw new RangeError("Audit log limit must be a non-negative integer");
+    const rows = this.#db.prepare(
+      "SELECT id, action, actor_conversation_id, target_ids_json, detail_json, created_at FROM audit_logs"
+      + (action === undefined ? "" : " WHERE action = ?") + " ORDER BY id DESC LIMIT ?",
+    ).all(...(action === undefined ? [limit] : [action, limit]));
+    return rows.map((row) => ({
+      id: Number(row.id), action: String(row.action), createdAt: String(row.created_at),
+      actorConversationId: row.actor_conversation_id === null ? null : String(row.actor_conversation_id),
+      targetIds: JSON.parse(String(row.target_ids_json)) as string[],
+      detail: JSON.parse(String(row.detail_json)) as Record<string, unknown>,
+    }));
   }
 
   // 协调同一 PLUGIN_DATA 下实例的同步握手文件操作，不跨 await 持锁。

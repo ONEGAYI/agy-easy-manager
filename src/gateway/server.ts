@@ -2,6 +2,7 @@ import { once } from "node:events";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { Directory } from "../domain/directory.js";
 import { DomainError, type DomainErrorCode } from "../domain/errors.js";
+import { ConversationLifecycle } from "../domain/lifecycle.js";
 import type { AntigravityHost } from "../host/antigravity-host.js";
 import { isLoopbackAuthority } from "../security/loopback.js";
 import { createRedactor } from "../security/redaction.js";
@@ -11,6 +12,7 @@ import { issueGatewayToken, TokenRegistry, type ScopedToken } from "./auth.js";
 import { publishHandshake, removeOwnedHandshake, type GatewayHandshake } from "./handshake.js";
 import { discoveryRoutes } from "./routes/discovery.js";
 import { hasBody, RequestBodyTooLarge, type HttpRoute } from "./routes/http.js";
+import { lifecycleRoutes } from "./routes/lifecycle.js";
 import { messageReadRoute } from "./routes/messages.js";
 import { readProjectStatus, type GatewayStatus } from "./status.js";
 
@@ -22,6 +24,10 @@ const DOMAIN_STATUS: Record<DomainErrorCode, number> = {
   AMBIGUOUS_PROJECT: 409,
   AMBIGUOUS_CONVERSATION: 409,
   GATEWAY_UNAVAILABLE: 503,
+  DRY_RUN_TOKEN_NOT_FOUND: 404,
+  DRY_RUN_TOKEN_EXPIRED: 410,
+  DRY_RUN_TOKEN_CONSUMED: 409,
+  DRY_RUN_TARGET_MISMATCH: 409,
 };
 
 export type GatewayOptions = {
@@ -32,6 +38,7 @@ export type GatewayOptions = {
   csrfToken?: string;
   scopedTokens?: readonly ScopedToken[];
   logger?: (line: string) => void;
+  now?: () => number;
 };
 
 export type RunningGateway = {
@@ -102,6 +109,7 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
       } },
       ...discoveryRoutes(directory, database),
       messageReadRoute(directory, host.appDataDir, redact.text),
+      ...lifecycleRoutes(new ConversationLifecycle(host, directory, database, { signal: probes.signal, now: options.now })),
     ];
 
     function sendJson(response: ServerResponse, code: number, payload: object) {

@@ -19,6 +19,7 @@ type RequestOptions = {
   headers?: Record<string, string>;
   body?: string;
   jsonErrorStatuses?: readonly number[];
+  maxJsonErrorBodyBytes?: number;
   timeoutMs: number;
   signal?: AbortSignal;
 };
@@ -29,7 +30,8 @@ export class LoopbackTransportError extends Error {}
 
 export async function requestLoopbackJson(
   url: URL,
-  { method = "GET", requestTarget, headers, body, jsonErrorStatuses, timeoutMs, signal }: RequestOptions,
+  { method = "GET", requestTarget, headers, body, jsonErrorStatuses,
+    maxJsonErrorBodyBytes = MAX_ERROR_BODY_BYTES, timeoutMs, signal }: RequestOptions,
 ): Promise<JsonResponse> {
   if (url.protocol !== "http:" || !isLoopbackAuthority(url.host) || url.username || url.password) {
     throw new Error("An HTTP loopback URL without credentials is required");
@@ -55,26 +57,29 @@ export async function requestLoopbackJson(
         response.on("error", fail);
         const status = response.statusCode!;
         const ok = status >= 200 && status < 300;
-        // 不跟随重定向；仅显式指定的本地 Gateway 业务错误可以读取有界 JSON。
-        if (!ok && (status < 400 || !jsonErrorStatuses?.includes(status))) {
+        const contentType = response.headers["content-type"]?.split(";", 1)[0].trim().toLowerCase();
+        // 不跟随重定向；仅为显式允许的状态读取有界 JSON 错误体。
+        if (!ok && (status < 400 || !jsonErrorStatuses?.includes(status) || contentType !== "application/json"
+          || Number(response.headers["content-length"]) > maxJsonErrorBodyBytes)) {
           resolve({ ok: false, status });
           response.destroy();
           return;
         }
-        let text = "";
+        const chunks: Buffer[] = [];
         let bytes = 0;
-        response.setEncoding("utf8");
-        response.on("data", (chunk: string) => {
-          if (!ok && (bytes += Buffer.byteLength(chunk)) > MAX_ERROR_BODY_BYTES) {
+        response.on("data", (chunk: Buffer) => {
+          bytes += chunk.length;
+          if (!ok && bytes > maxJsonErrorBodyBytes) {
             resolve({ ok: false, status });
             response.destroy();
           } else {
-            text += chunk;
+            chunks.push(chunk);
           }
         });
         response.on("end", () => {
           try {
-            const payload = JSON.parse(text) as unknown;
+            const data = Buffer.concat(chunks, bytes);
+            const payload = JSON.parse(ok ? data.toString("utf8") : new TextDecoder("utf8", { fatal: true }).decode(data)) as unknown;
             resolve(ok ? { ok: true, body: payload } : { ok: false, status, body: payload });
           } catch {
             if (ok) reject(new Error("Invalid loopback HTTP JSON response"));
