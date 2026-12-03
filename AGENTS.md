@@ -50,11 +50,14 @@ agy-easy-manager/
 │   │   ├── domain.md        # 领域文档消费与布局约定
 │   │   ├── issue-tracker.md # GitHub Issues 票仓操作约定
 │   │   └── triage-labels.md # Issue 分诊五类标签映射表
+│   ├── assets/              # 文档视觉与品牌矢量素材目录
+│   │   └── hero-banner.svg # README 首屏深色品牌英雄横幅
 │   ├── install-and-smoke.md # 本机安装与真宿主烟测指南
 │   └── research.md          # 远控网关调研与本机探针记录
 ├── GLOSSARY.md         # 领域统一术语表
 ├── package-lock.json   # npm 依赖精确锁文件
 ├── package.json        # Node 24 ESM 工程清单与脚本
+├── README.md           # 面向用户的项目展示主页与上手指南
 ├── scripts/            # 构建与测试辅助脚本目录
 │   ├── install-plugin.mjs  # 插件离线安装与发布 CLI
 │   ├── smoke-real-host.mjs # 按需真宿主端到端烟测 CLI
