@@ -1,6 +1,4 @@
 import { createHash, randomBytes } from "node:crypto";
-import { createReadStream } from "node:fs";
-import { join } from "node:path";
 import type { z } from "zod";
 import { renderNextStep } from "../copy/agent-copy.js";
 import { ConversationServiceHttpError, type AntigravityHost } from "../host/antigravity-host.js";
@@ -12,6 +10,7 @@ import {
   createConversationInput, DELETE_DRY_RUN_TTL_SECONDS, deleteConversationInput, updateConversationInput,
   type DeleteConversationResult, type DryRunTarget,
 } from "./lifecycle-contract.js";
+import { readCompactTranscriptLines } from "./message-view.js";
 
 type LifecycleOptions = { signal?: AbortSignal; now?: () => number };
 type LifecycleState = Pick<GatewayDatabase, "createDryRunToken" | "assertDryRunTokenUsable" | "consumeDryRunToken" | "appendAuditLog">;
@@ -35,20 +34,9 @@ function isTurn(line: string): boolean {
 }
 
 async function countTurns(appDataDir: string, id: string, signal?: AbortSignal): Promise<number> {
-  const path = join(appDataDir, "brain", id, ".system_generated", "logs", "transcript.jsonl");
   let turnCount = 0;
-  let tail = "";
-  try {
-    for await (const chunk of createReadStream(path, { encoding: "utf8", signal })) {
-      const lines = (tail + chunk).split("\n");
-      tail = lines.pop()!;
-      for (const line of lines) if (isTurn(line)) turnCount++;
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
-    throw error;
-  }
-  return turnCount + Number(isTurn(tail));
+  for await (const line of readCompactTranscriptLines(appDataDir, id, signal)) if (isTurn(line)) turnCount++;
+  return turnCount;
 }
 
 function deleteFailure(error: unknown): string {
@@ -147,20 +135,27 @@ export class ConversationLifecycle {
       };
     }
 
-    this.database.consumeDryRunToken({ tokenHash, targetSetHash, now: timestamp(now()) });
+    const intentAuditId = this.database.consumeDryRunToken({ tokenHash, targetSetHash, targetIds, now });
     const deletedIds: string[] = [];
     const failed: Array<{ id: string; error: string }> = [];
+    const outcomes: Array<{ id: string; status: "deleted" | "failed" | "unknown"; error?: string }> = [];
     for (const id of targetIds) {
+      const attempted = !signal?.aborted;
       try {
         signal?.throwIfAborted();
         await this.host.callConversationService("DeleteConversation", { conversationId: id }, signal);
         deletedIds.push(id);
+        outcomes.push({ id, status: "deleted" });
       } catch (error) {
-        failed.push({ id, error: deleteFailure(error) });
+        const result = { id, error: deleteFailure(error) };
+        failed.push(result);
+        outcomes.push({ ...result, status: !attempted || error instanceof ConversationServiceHttpError ? "failed" : "unknown" });
       }
     }
     const detail = { deletedIds, ...(failed.length > 0 && { failed }) };
-    this.database.appendAuditLog({ action: "delete_conversation", targetIds, detail });
+    this.database.appendAuditLog({
+      action: "delete_conversation", targetIds, detail: { phase: "result", intentAuditId, ...detail, outcomes },
+    });
     return { dryRun: false, ...detail };
   }
 

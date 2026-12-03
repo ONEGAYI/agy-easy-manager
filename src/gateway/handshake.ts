@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { closeSync, fchmodSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { GATEWAY_TOKEN_PATTERN } from "./auth.js";
@@ -49,6 +50,10 @@ function handshakePath(pluginDataDir: string): string {
 
 export function readHandshake(pluginDataDir: string): GatewayHandshake {
   return handshakeSchema.parse(JSON.parse(readFileSync(handshakePath(pluginDataDir), "utf8")));
+}
+
+export async function readHandshakeAsync(pluginDataDir: string, signal: AbortSignal): Promise<GatewayHandshake> {
+  return handshakeSchema.parse(JSON.parse(await readFile(handshakePath(pluginDataDir), { encoding: "utf8", signal })));
 }
 
 export function publishHandshake(pluginDataDir: string, handshake: GatewayHandshake): void {

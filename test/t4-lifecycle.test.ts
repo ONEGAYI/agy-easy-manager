@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { publishHandshake } from "#app/gateway/handshake";
@@ -324,11 +325,15 @@ test("T4 删除确认：拒绝过期、伪造及集合变化；并发仅一次�
   const state = new GatewayDatabase(fixture.pluginDataDir);
   try {
     const audit = state.listAuditLogs();
-    assert.equal(audit.length, 1);
+    assert.equal(audit.length, 2);
     assert.deepEqual(audit[0], {
-      id: 1, action: "delete_conversation", actorConversationId: null,
-      targetIds: [SECOND, FIRST], detail, createdAt: audit[0].createdAt,
+      id: 2, action: "delete_conversation", actorConversationId: null,
+      targetIds: [SECOND, FIRST], createdAt: audit[0].createdAt,
+      detail: { phase: "result", intentAuditId: 1, ...detail,
+        outcomes: [SECOND, FIRST].map((id) => ({ id, status: "deleted" })) },
     });
+    assert.deepEqual(audit[1], { id: 1, action: "delete_conversation", actorConversationId: null,
+      targetIds: [SECOND, FIRST], createdAt: new Date(now).toISOString(), detail: { phase: "intent", status: "in_progress" } });
     assert.ok(Number.isFinite(Date.parse(audit[0].createdAt)));
     state.appendAuditLog({ action: "other", actorConversationId: THIRD, targetIds: [], detail: {} });
     assert.deepEqual(state.listAuditLogs({ action: "delete_conversation" }), audit);
@@ -354,9 +359,75 @@ test("T4 删除批次：宿主拒绝单个目标时继续，回传并审计各�
   assert.deepEqual(fixture.conversations.map(({ id }) => id), [FIRST, THIRD]);
   await call("delete_conversation", { conversations, confirmToken }, "DRY_RUN_TOKEN_CONSUMED");
   readSqlite(fixture.pluginDataDir, (db) => {
-    const log = db.prepare("SELECT target_ids_json, detail_json FROM audit_logs WHERE action = 'delete_conversation'").get();
+    const log = db.prepare("SELECT target_ids_json, detail_json FROM audit_logs WHERE action = 'delete_conversation' ORDER BY id DESC").get();
     assert.deepEqual(JSON.parse(String(log?.target_ids_json)), conversations);
-    assert.deepEqual(JSON.parse(String(log?.detail_json)), { deletedIds: result.deletedIds, failed: result.failed });
+    assert.deepEqual(JSON.parse(String(log?.detail_json)), { phase: "result", intentAuditId: 1,
+      deletedIds: result.deletedIds, failed: result.failed,
+      outcomes: [{ id: FIRST, status: "failed", error: "删除 Conversation 失败（HTTP 503）" }, { id: SECOND, status: "deleted" }] });
+  });
+});
+
+test("删除确认在等待 SQLite 写锁期间跨过 120 秒时，令牌不消费、不触发删除", async (t) => {
+  const shared = new Int32Array(new SharedArrayBuffer(8));
+  const { fixture, call } = await setup(t, { now: () => BASE_TIME + Atomics.load(shared, 1) });
+  seedTargets(fixture);
+  const conversations = [FIRST];
+  const { confirmToken } = await call("delete_conversation", { conversations });
+  const worker = new Worker(`
+    const { parentPort, workerData } = require('node:worker_threads');
+    const { DatabaseSync } = require('node:sqlite');
+    const { path, clock } = workerData;
+    const db = new DatabaseSync(path);
+    db.exec('BEGIN IMMEDIATE');
+    parentPort.postMessage('locked');
+    if (Atomics.wait(clock, 0, 0, 4000) !== 'timed-out') {
+      Atomics.wait(clock, 0, 1, 150);
+      Atomics.store(clock, 1, 120000);
+    }
+    db.exec('COMMIT');
+    db.close();
+  `, { eval: true, workerData: { path: join(fixture.pluginDataDir, "gateway.sqlite"), clock: shared } });
+  t.after(async () => { await worker.terminate(); });
+  await once(worker, "message");
+  const original = fixture.host.callConversationService;
+  fixture.host.callConversationService = async <TReq, TRes>(method: string, body: TReq, signal?: AbortSignal) => {
+    const response = await original<TReq, TRes>(method, body, signal);
+    if (method === "GetConversation") {
+      Atomics.store(shared, 0, 1);
+      Atomics.notify(shared, 0);
+    }
+    return response;
+  };
+  await call("delete_conversation", { conversations, confirmToken }, "DRY_RUN_TOKEN_EXPIRED");
+  assert.equal(Atomics.load(shared, 1), 120_000);
+  assert.ok(!fixture.conversationCalls.some(({ method }) => method === "DeleteConversation"));
+  assert.equal(readSqlite(fixture.pluginDataDir, (db) => db.prepare("SELECT consumed_at FROM dry_run_tokens").get()?.consumed_at), null);
+  assert.equal(readSqlite(fixture.pluginDataDir, (db) => db.prepare("SELECT count(*) AS n FROM audit_logs").get()?.n), 0);
+});
+
+test("宿主删除中途断连时，调用前已有持久化删除意图，未确认目标记 unknown", async (t) => {
+  const { fixture, call } = await setup(t);
+  seedTargets(fixture);
+  const original = fixture.host.callConversationService;
+  let observed: unknown;
+  fixture.host.callConversationService = async (method, body, signal) => {
+    if (method === "DeleteConversation") {
+      observed = readSqlite(fixture.pluginDataDir, (db) => {
+        const intent = db.prepare("SELECT detail_json FROM audit_logs").get();
+        return [db.prepare("SELECT consumed_at FROM dry_run_tokens").get()?.consumed_at !== null,
+          intent ? JSON.parse(String(intent.detail_json)) : undefined];
+      });
+      throw new Error("连接在宿主确认前断开");
+    }
+    return original(method, body, signal);
+  };
+  const conversations = [FIRST];
+  const { confirmToken } = await call("delete_conversation", { conversations });
+  await call("delete_conversation", { conversations, confirmToken });
+  assert.deepEqual(observed, [true, { phase: "intent", status: "in_progress" }]);
+  readSqlite(fixture.pluginDataDir, (db) => {
+    const latest = db.prepare("SELECT detail_json FROM audit_logs ORDER BY id DESC LIMIT 1").get();
+    assert.deepEqual(JSON.parse(String(latest?.detail_json)).outcomes, [{ id: FIRST, status: "unknown", error: "删除 Conversation 失败" }]);
   });
 });
 

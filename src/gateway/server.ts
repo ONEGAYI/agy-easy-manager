@@ -4,6 +4,7 @@ import { Directory } from "../domain/directory.js";
 import { DomainError, type DomainErrorCode } from "../domain/errors.js";
 import { ConversationLifecycle } from "../domain/lifecycle.js";
 import { MailboxService, type MailboxSafetyOptions } from "../domain/mailbox.js";
+import { shutdownSearchWorkers } from "../domain/search.js";
 import { WaitReplyCoordinator } from "../domain/wait-reply.js";
 import type { AntigravityHost } from "../host/antigravity-host.js";
 import { isLoopbackAuthority } from "../security/loopback.js";
@@ -39,6 +40,7 @@ const DOMAIN_STATUS: Record<DomainErrorCode, number> = {
   RATE_LIMITED: 429,
   DUPLICATE_MESSAGE: 409,
   DISPATCH_FAILED: 502,
+  TRANSCRIPT_LIMIT_EXCEEDED: 422,
 };
 
 export type GatewayOptions = {
@@ -73,9 +75,9 @@ function closeServer(server: Server, probes: AbortController, timeoutMs: number)
 export async function startGateway(options: GatewayOptions): Promise<RunningGateway> {
   const { pluginDataDir, host, shutdownTimeoutMs = 1_000, scopedTokens = [], logger = console.error } = options;
   const csrfToken = options.csrfToken ?? process.env.ANTIGRAVITY_CSRF_TOKEN;
-  const redact = createRedactor(csrfToken);
-  const log = (context: string, error: unknown) => logger(`${context}: ${redact.details(error)}`);
   const token = issueGatewayToken();
+  const redact = createRedactor([csrfToken, token, ...scopedTokens.map((entry) => entry.token)]);
+  const log = (context: string, error: unknown) => logger(`${context}: ${redact.details(error)}`);
   const probes = new AbortController();
   let db: GatewayDatabase | undefined;
   let mailbox: MailboxService | undefined;
@@ -84,13 +86,17 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
 
   const release = async () => {
     try {
-      if (server?.listening) await closeServer(server, probes, shutdownTimeoutMs);
-      else probes.abort();
+      const closing = server?.listening ? closeServer(server, probes, shutdownTimeoutMs) : undefined;
+      if (!closing) probes.abort();
+      await Promise.all([closing, shutdownSearchWorkers(probes.signal)]);
     } finally {
       try {
         await mailbox?.settleDispatches();
         if (published) {
-          await db?.withWriteLockRetry(() => removeOwnedHandshake(pluginDataDir, token), HANDSHAKE_CLEANUP_RETRY);
+          await db?.withWriteLockRetry(() => {
+            mailbox?.recoverInterruptedDispatches();
+            removeOwnedHandshake(pluginDataDir, token);
+          }, HANDSHAKE_CLEANUP_RETRY);
         }
       } finally {
         db?.close();
@@ -114,6 +120,7 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
       ...options.mailboxOptions, signal: probes.signal,
       onError: (error) => log("Antigravity mailbox failed", error),
     });
+    mailbox.recoverInterruptedDispatches();
     const waitReplies = new WaitReplyCoordinator(host, directory, database, mailbox, {
       signal: probes.signal,
       onError: (error) => log("Antigravity lifecycle check failed", error),

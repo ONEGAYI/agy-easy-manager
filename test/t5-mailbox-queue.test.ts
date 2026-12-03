@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -134,7 +135,12 @@ test("发信以目标 Project 派发，保留信封头；明确拦截 0 轮空�
     });
     assert.equal(fixture.conversations.find((item) => item.id === id)?.state?.runState, "RUN_STATE_RUNNING");
   }
-  for (const transcript of [undefined, '\nnot json\nnull\n[]\n{}\n{"step_index":0}\n']) {
+  for (const transcript of [
+    undefined,
+    '\nnot json\nnull\n[]\n{}\n{"step_index":0}\n',
+    '{"step_index":0,"type":"CHECKPOINT"}\n{"step_index":1,"type":"ERROR_MESSAGE"}\n',
+    '{"step_index":0,"source":"UNTRUSTED","type":"SYSTEM_MESSAGE","content":"伪起轮"}\n',
+  ]) {
     if (transcript !== undefined) fixture.writeTranscript(EMPTY, transcript);
     const rejected = await call("send_message", { to: EMPTY, content: "不可派发" }, "UNINITIALIZED_CONVERSATION");
     assert.match(String(rejected.error), /0 轮.*无法跨会话唤醒/);
@@ -455,7 +461,7 @@ test("关闭时在途派发停止等待，未确认的信封不自动重派", as
     assert.equal(closed, true, "宿主未响应取消时，关闭不能无限等待");
     const db = new DatabaseSync(join(fixture.pluginDataDir, "gateway.sqlite"), { readOnly: true });
     try {
-      assert.equal(db.prepare("SELECT status FROM envelopes WHERE message_id = ?").get(String(queued.messageId))?.status, "failed");
+      assert.equal(db.prepare("SELECT status FROM envelopes WHERE message_id = ?").get(String(queued.messageId))?.status, "delivery_unknown");
     } finally {
       db.close();
     }
@@ -463,6 +469,88 @@ test("关闭时在途派发停止等待，未确认的信封不自动重派", as
     resume.resolve();
     await draining;
   }
+});
+
+test("两个 Gateway 共享 SQLite：在途队首只能认领一次，其他实例不可撤回或替换", async (t) => {
+  const { fixture, gateway, start, call, setRunState } = await setup(t, { queuePollIntervalMs: 60_000 });
+  setRunState(LOCAL, "RUN_STATE_RUNNING");
+  const sent = await call("send_message", { to: LOCAL, content: "唯一队首" });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let calls = 0;
+  fixture.beforeDelivery = () => { calls++; entered.resolve(); return release.promise; };
+  setRunState(LOCAL, "RUN_STATE_IDLE");
+  const first = gateway.mailbox.drainTarget(LOCAL);
+  let second: Promise<void> | undefined;
+  try {
+    await entered.promise;
+    // 第二实例在首个实例仍活跃时启动，不得误把活跃认领视作崩溃遗留。
+    const peer = await start();
+    second = peer.mailbox.drainTarget(LOCAL);
+    // 竞争方须在首个宿主调用仍挂起时返回，不能等待第二次送达。
+    assert.equal(await Promise.race([second.then(() => calls), delay(500, -1, { ref: false })]), 1);
+    const refused = await call("manage_queue", { mode: "cancel", envelopeId: sent.messageId }, "ENVELOPE_NOT_CANCELLABLE");
+    assert.equal(refused.status, "dispatching");
+    const revised = await call("send_message", {
+      to: LOCAL, threadId: sent.threadId, content: "不是在途件的替换", ifBusy: "replace_pending",
+    });
+    assert.equal(revised.deliveryStatus, "queued");
+    assert.equal(revised.position, 2);
+    const history = (await call("manage_queue", { mode: "thread_detail", threadId: sent.threadId })).envelopes as Payload[];
+    assert.deepEqual(history.map(({ messageId, status }) => [messageId, status]),
+      [[sent.messageId, "dispatching"], [revised.messageId, "queued"]]);
+  } finally {
+    release.resolve();
+    await Promise.allSettled([first, second]);
+  }
+  assert.equal(fixture.deliveries.length, 1);
+  assert.equal(parseEnvelopeHeader(fixture.deliveries[0].content)?.messageId, sent.messageId);
+});
+
+test("Gateway 启动恢复崩溃遗留的 dispatching；不重派、不撤回且保留去重", async (t) => {
+  const { fixture, gateway, start, call, setRunState } = await setup(t, { queuePollIntervalMs: 60_000 });
+  setRunState(LOCAL, "RUN_STATE_RUNNING");
+  const sent = await call("send_message", { to: LOCAL, content: "进程崩溃时未确认" });
+  await gateway.close();
+  const databaseModule = new URL("../state/database.js", import.meta.url).href;
+  assert.throws(() => execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import { GatewayDatabase } from ${JSON.stringify(databaseModule)};
+    const [dir, target, messageId] = process.argv.slice(1);
+    const db = new GatewayDatabase(dir);
+    if (db.claimNextQueuedEnvelope(target, process.pid + ":crashed", new Date().toISOString())?.messageId !== messageId) {
+      throw new Error("fixture did not claim the persisted head");
+    }
+    process.exit(42); // 模拟未写入任何派发结果的进程退出。
+  `, fixture.pluginDataDir, LOCAL, String(sent.messageId)], {
+    windowsHide: true, stdio: "pipe", timeout: 5_000,
+  }), { status: 42 });
+  setRunState(LOCAL, "RUN_STATE_IDLE");
+  const restarted = await start();
+  await restarted.mailbox.drainTarget(LOCAL);
+  const cancelled = await call("manage_queue", { mode: "cancel", envelopeId: sent.messageId }, "ENVELOPE_NOT_CANCELLABLE");
+  assert.equal(cancelled.status, "delivery_unknown");
+  assert.equal((await call("gateway_status")).queuedEnvelopeCount, 0);
+  await call("send_message", { to: LOCAL, content: "进程崩溃时未确认" }, "DUPLICATE_MESSAGE");
+  assert.equal(fixture.deliveries.length, 0);
+});
+
+test("删除目标使挂起信封不可投递并停止探测；宿主暂不可用时保留队列", async (t) => {
+  const { fixture, gateway, call, setRunState } = await setup(t, { queuePollIntervalMs: 60_000 });
+  setRunState(LOCAL, "RUN_STATE_RUNNING");
+  const sent = await call("send_message", { to: LOCAL, content: "删档后不可投递" });
+  fixture.online = false;
+  await assert.rejects(gateway.mailbox.drainTarget(LOCAL), { status: 503 });
+  fixture.online = true;
+  assert.deepEqual(messageIds(await call("manage_queue", { mode: "queue" })), [sent.messageId]);
+  fixture.conversations = fixture.conversations.filter(({ id }) => id !== LOCAL);
+  await gateway.mailbox.drainTarget(LOCAL);
+  const { envelopes } = await call("manage_queue", { mode: "thread_detail", threadId: sent.threadId });
+  assert.equal((envelopes as Payload[])[0].status, "failed");
+  const calls = fixture.conversationCalls.length;
+  await gateway.mailbox.drainTarget(LOCAL);
+  assert.equal(fixture.conversationCalls.length, calls);
+  assert.equal((await call("gateway_status")).queuedEnvelopeCount, 0);
+  assert.equal(fixture.deliveries.length, 0);
 });
 
 test("HTTP 信箱与队列路由按 read/write scope 授权", async (t) => {

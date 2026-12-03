@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
-import { request } from "node:http";
+import { createServer, request } from "node:http";
+import { once } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
 import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import workerThreads from "node:worker_threads";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { Directory } from "#app/domain/directory";
+import { publishHandshake } from "#app/gateway/handshake";
 import { startGateway, type RunningGateway } from "#app/gateway/server";
+import { GatewayClient } from "#app/mcp/gateway-client";
 import { GatewayDatabase } from "#app/state/database";
 import { readAgentCopySpec } from "./fixtures/agent-copy-spec.js";
 import { assertNoCsrf, createFakeAntigravityHost, FAKE_CSRF_TOKEN } from "./fixtures/fake-antigravity-host.js";
@@ -254,12 +260,13 @@ test("T2 Stdio：LS 创建标签、归档、运行状态、精确 UUID 与普通
   assert.deepEqual(ids(await call("list_conversations", { query: PRIMARY.toUpperCase() })), [PRIMARY]);
 });
 
-test("T2 Stdio：原生会话引用、短前缀优先、标题/摘要与歧义候选", async (t) => {
+test("T2 Stdio：原生会话引用、短前缀、标题/摘要与歧义候选", async (t) => {
   const { fixture, call } = await setup(t);
   seed(fixture);
   for (const query of [
     "Conversation ID: <" + PRIMARY.toUpperCase() + ">, Title: 共同标题",
     "@[conversation] (" + PRIMARY + ")",
+    "@[conversation:Markdown 入门] Conversation ID: " + PRIMARY + ", Title: Markdown 入门",
     "5FF1D54F", "5ff1", "5ff1d54f-123",
     "markdown 入门", "FINAL CHECKLIST",
   ]) {
@@ -279,6 +286,27 @@ test("T2 Stdio：原生会话引用、短前缀优先、标题/摘要与歧义�
     ]);
   }
   await call("list_conversations", { query: "@[conversation] " + FIRST + " " + SECOND }, "INVALID_ARGUMENT");
+});
+
+test("普通标题内的 Conversation ID 不改写寻址；短前缀与精确标题合并判歧义", async (t) => {
+  const { fixture, call } = await setup(t);
+  const prefix = PRIMARY.slice(0, 8);
+  const embedded = `旧排查笔记：Conversation ID: ${PRIMARY}, Title: 迁移记录`;
+  fixture.conversations = [
+    { id: FIRST, annotations: { title: embedded } },
+    { id: SECOND, annotations: { title: prefix } },
+    { id: PRIMARY, annotations: { title: "真正的 Conversation ID" }, state: { summary: prefix } },
+  ];
+  assert.deepEqual(ids(await call("list_conversations", { query: embedded })), [FIRST]);
+  assert.equal((await call("update_conversation", { conversation: embedded, pinned: true })).id, FIRST);
+  for (const [tool, args] of [
+    ["list_conversations", { query: prefix }],
+    ["update_conversation", { conversation: prefix, pinned: true }],
+  ] as const) {
+    const { candidates } = await call(tool, args, "AMBIGUOUS_CONVERSATION");
+    assert.deepEqual((candidates as Conversation[]).map(({ id }) => id), [PRIMARY, SECOND]);
+  }
+  assert.deepEqual(ids(await call("list_conversations", { query: PRIMARY })), [PRIMARY]);
 });
 
 test("T2 Stdio：分页游标在宿主重排和删除锚点后仍不漏页，nextStep 逐字对齐", async (t) => {
@@ -427,7 +455,7 @@ test("T2 Directory：解析器可供其他工具直接调用，精确 ID 优先�
   await assert.rejects(directory.resolveConversation(missing), { code: "NOT_FOUND" });
   fixture.wrapGetConversation = false;
   fixture.conversations.find(({ id }) => id === UNBOUND)!.annotations!.title = "5ff1d54f";
-  assert.equal((await directory.resolveConversation("5FF1D54F")).id, PRIMARY);
+  await assert.rejects(directory.resolveConversation("5FF1D54F"), { code: "AMBIGUOUS_CONVERSATION" });
   assert.equal((await directory.resolveConversation("fInAl ChEcKlIsT")).id, PRIMARY);
   await assert.rejects(directory.resolveConversation("Markdown"), { code: "NOT_FOUND" });
   await assert.rejects(directory.resolveConversation("共同标题"), { code: "AMBIGUOUS_CONVERSATION" });
@@ -474,4 +502,76 @@ test("T2 HTTP：停机可取消正在读取的 agentapi 工作区信息", { time
   await gateway.close();
   assert.equal(signal.aborted, true);
   await response;
+});
+
+test("并发正则查询达到 Worker 上限后拒绝新请求，Gateway 等待现有 Worker 真正退出", async (t) => {
+  const { gateway, fixture, http } = await setup(t);
+  seed(fixture);
+  const ActualWorker = workerThreads.Worker;
+  const active = new Set<InstanceType<typeof ActualWorker>>();
+  const entered = Promise.withResolvers<void>();
+  workerThreads.Worker = class extends ActualWorker {
+    constructor() {
+      super("setInterval(() => {}, 1000)", { eval: true });
+      active.add(this);
+      this.once("exit", () => active.delete(this));
+      if (active.size === 2) entered.resolve();
+    }
+    override async terminate() {
+      await delay(60);
+      return super.terminate();
+    }
+  };
+  syncBuiltinESMExports();
+  const path = "/v1/projects?query=review&matchMode=regex";
+  const pending = Promise.allSettled([http("GET", path, READ_TOKEN), http("GET", path, READ_TOKEN)]);
+  try {
+    await entered.promise;
+    const extra = await http("GET", path, READ_TOKEN);
+    assert.equal(extra.status, 503);
+    assert.equal(active.size, 2);
+    await gateway.close();
+    assert.equal(active.size, 0, "close 须等 Worker 退出");
+  } finally {
+    workerThreads.Worker = ActualWorker;
+    syncBuiltinESMExports();
+    await gateway.close();
+    await pending;
+  }
+});
+
+test("别名 set 和 remove 已落库但连接断开时，不在新握手上重放写入", async (t) => {
+  const { fixture, gateway } = await setup(t);
+  const executed: string[] = [];
+  const server = createServer((request, response) => {
+    request.resume().on("end", () => {
+      const method = request.method!;
+      executed.push(method);
+      const state = new GatewayDatabase(fixture.pluginDataDir);
+      try {
+        if (method === "PUT") state.setProjectAlias("not-replayed", WIN);
+        else state.removeProjectAlias("not-replayed");
+      } finally {
+        state.close();
+      }
+      publishHandshake(fixture.pluginDataDir, gateway.handshake);
+      response.destroy();
+    });
+  }).listen(0, "127.0.0.1");
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const stale = { ...gateway.handshake, port: address.port };
+  const client = new GatewayClient(fixture.pluginDataDir);
+  for (const action of ["set", "remove"] as const) {
+    publishHandshake(fixture.pluginDataDir, stale);
+    await assert.rejects(client.manageProjectAlias(action === "set"
+      ? { action, alias: "not-replayed", projectId: WIN } : { action, alias: "not-replayed" }),
+    { message: /Gateway unavailable/ });
+    const result = await client.manageProjectAlias({ action: "list" });
+    assert.ok("aliases" in result);
+    assert.deepEqual(result.aliases.map(({ alias }) => alias), action === "set" ? ["not-replayed"] : []);
+  }
+  assert.deepEqual(executed, ["PUT", "DELETE"]);
 });

@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { writeFileSync } from "node:fs";
+import fs, { writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { publishHandshake } from "#app/gateway/handshake";
 import { startGateway, type GatewayOptions } from "#app/gateway/server";
 import { GatewayClient } from "#app/mcp/gateway-client";
 import { readAgentCopySpec } from "./fixtures/agent-copy-spec.js";
@@ -132,7 +134,7 @@ async function setup(t: TestContext, overrides: Partial<GatewayOptions> = {}) {
       headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify(body),
     });
   }
-  return { fixture, gateway: running, client, call, beginWait, activeWaiters, waitForCount, setState, transcript, send, hook, stop, deliveredToB, post };
+  return { fixture, gateway: running, client, call, beginWait, activeWaiters, waitForCount, setState, transcript, send, hook, stop, deliveredToB, post, logs };
 }
 
 test("真实 Hook CLI 即时刷新工作区；只有 fullyIdle 的 Stop 驱动出队", async (t) => {
@@ -154,6 +156,8 @@ test("真实 Hook CLI 即时刷新工作区；只有 fullyIdle 的 Stop 驱动�
   await s.hook({
     hookEventName: "Stop", terminationReason: "completed", executionNum: 2, workspacePaths: ["/workspace/from-stop"],
   });
+  assert.equal(s.deliveredToB().length, 0);
+  await s.stop();
   assert.equal(s.deliveredToB().length, 1);
   assert.deepEqual(await workspaces(), ["/workspace/from-stop"]);
 });
@@ -172,7 +176,7 @@ test("Hook CLI 对空或非法 stdin、缺失或损坏握手、不可达、非 2
 
   let received = 0;
   const server = createServer((_request, response) => {
-    if (++received === 1) response.writeHead(503).end(FAKE_CSRF_TOKEN);
+    if (++received === 1) response.writeHead(503).end(FAKE_CSRF_TOKEN + " " + gateway.handshake.token);
     // 第二次请求保持打开，让 CLI 的短超时收尾。
   });
   server.listen(0, "127.0.0.1");
@@ -187,6 +191,55 @@ test("Hook CLI 对空或非法 stdin、缺失或损坏握手、不可达、非 2
   await runHook(fixture.env, event);
   await runHook(fixture.env, event);
   assert.equal(received, 2);
+});
+
+test("Hook CLI 在 stdin 只收到半截 JSON 且对方不关管道时，仍按总截止时间输出 {} 并退出 0", { timeout: 4_000 }, async () => {
+  const child = spawn(process.execPath, [HOOK_CLI], {
+    env: { ...process.env, AGY_HOOK_TIMEOUT_MS: "250" }, stdio: "pipe", windowsHide: true,
+  });
+  let stdout = "", stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+  const closed = once(child, "close");
+  try {
+    child.stdin.write('{"hookEventName": "Stop", "conver');
+    assert.deepEqual(await Promise.race([closed, delay(1_600, "still reading")]), [0, null]);
+    assert.equal(stdout, "{}");
+    assert.equal(stderr, "");
+  } finally {
+    child.stdin.destroy();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await Promise.race([closed, delay(800)]);
+  }
+});
+
+test("Gateway 脱敏 CSRF、主签发与 scoped Bearer：HTTP 和 Stdio 回执、L2 分页及失败日志", async (t) => {
+  const s = await setup(t);
+  const secretText = [FAKE_CSRF_TOKEN, s.gateway.handshake.token, READ_TOKEN, WRITE_TOKEN].join(" / ");
+  const redactedText = ["[REDACTED]", "[REDACTED]", "[REDACTED]", "[REDACTED]"].join(" / ");
+  const { threadId } = await s.send("回执与阅读脱敏");
+  await s.send(secretText, { fromConversationId: B, to: A, threadId });
+  assert.equal((await s.call("wait_reply", { threadId })).content, redactedText);
+  const response = await s.post("/v1/wait-reply", { threadId }, READ_TOKEN);
+  assert.equal(response.status, 200);
+  assert.equal((await response.json() as Payload).content, redactedText);
+
+  s.transcript(user(secretText), planner(secretText));
+  const outline = await s.call("read_conversation_messages", { conversation: B });
+  assert.equal((outline.turns as Payload[])[0].finalReplyPreview, redactedText);
+  let content = "", offset = 0;
+  while (true) {
+    const page = await s.call("read_conversation_messages", { conversation: B, mode: "step", stepIndex: 1, offset, limit: 13 });
+    content += page.content;
+    if (!page.hasMore) break;
+    assert.equal(page.nextOffset, offset += 13);
+  }
+  assert.equal(JSON.parse(content).content, redactedText);
+  s.fixture.beforeDelivery = () => { throw new Error("宿主派发异常：" + secretText); };
+  await s.call("send_message", { to: C, content: "验证日志" }, "DISPATCH_FAILED");
+  assert.ok(s.logs.some((line) => line.includes("宿主派发异常：" + redactedText)));
+  assert.ok([FAKE_CSRF_TOKEN, s.gateway.handshake.token, READ_TOKEN, WRITE_TOKEN].every((token) =>
+    !s.logs.join("\n").includes(token)));
 });
 
 test("显式回执只接收目标向请求方发回的同线程信封，按 hop 区分同毫秒消息", async (t) => {
@@ -220,8 +273,59 @@ test("调用前到达的显式回信直接命中；随后同方向的新请求�
   await s.send("next request", { threadId });
   const waiting = s.beginWait(threadId);
   await s.waitForCount(1);
+  s.setState(B, IDLE);
+  await s.stop();
   const latestReply = await s.send("next reply", { threadId, fromConversationId: B, to: A });
   assert.equal((await waiting).messageId, latestReply.messageId);
+});
+
+test("M2 排队时的同线程旧回信只属于 M1；实时和历史等待都只交付 M2 的新回信", async (t) => {
+  const s = await setup(t);
+  const { threadId } = await s.send("M1");
+  const m2 = await s.send("M2", { threadId });
+  assert.equal(m2.deliveryStatus, "queued");
+  const waiting = s.beginWait(threadId);
+  await s.waitForCount(1);
+  await s.send("M1 的回信", { threadId, fromConversationId: B, to: A });
+  assert.equal(await s.activeWaiters(), 1, "仍未派发的 M2 不可认领");
+  const historical = s.beginWait(threadId);
+  await s.waitForCount(2);
+  s.setState(B, IDLE);
+  await s.stop();
+  assert.equal(s.deliveredToB().length, 2);
+  assert.equal(await s.activeWaiters(), 2);
+  const reply = await s.send("M2 的回信", { threadId, fromConversationId: B, to: A });
+  assert.deepEqual((await Promise.all([waiting, historical])).map(({ messageId }) => messageId), [reply.messageId, reply.messageId]);
+  assert.equal((await s.call("wait_reply", { threadId })).messageId, reply.messageId);
+});
+
+test("派发与旧回信落库同毫秒时，派发前已有的回信仍不能匹配新请求", async (t) => {
+  const s = await setup(t);
+  const { threadId } = await s.send("先派发");
+  await s.send("第一封回信", { threadId, fromConversationId: B, to: A });
+  await s.send("后排队", { threadId });
+  await s.send("派发前入库的旧回信", { threadId, fromConversationId: B, to: A });
+  s.setState(B, IDLE);
+  await s.stop();
+  assert.equal(s.deliveredToB().length, 2);
+  const waiting = s.beginWait(threadId);
+  await s.waitForCount(1);
+  const reply = await s.send("派发后的回信", { threadId, fromConversationId: B, to: A });
+  assert.equal((await waiting).messageId, reply.messageId);
+});
+
+test("两封请求已派发但旧请求仍未匹配时，新等待器不抢占第一封反向回信", async (t) => {
+  const s = await setup(t);
+  const { threadId } = await s.send("旧请求尚无显式回信");
+  await s.send("新请求", { threadId });
+  s.setState(B, IDLE);
+  await s.stop();
+  const waiting = s.beginWait(threadId);
+  await s.waitForCount(1);
+  await s.send("优先归旧请求的回信", { threadId, fromConversationId: B, to: A });
+  assert.equal(await s.activeWaiters(), 1);
+  const reply = await s.send("可唯一归给新请求的回信", { threadId, fromConversationId: B, to: A });
+  assert.equal((await waiting).messageId, reply.messageId);
 });
 
 test("旧回合 Stop 只派发排队信封；新回合 Stop 只返回精确匹配的 L1 回复", async (t) => {
@@ -281,7 +385,7 @@ test("匹配回合只有 tool_calls 时，不借用其他回合正文，仍能�
   const { threadId } = await s.send("request with tool calls only");
   const waiting = s.beginWait(threadId);
   await s.waitForCount(1);
-  s.transcript(system(s.deliveredToB()[0].content), planner("tool call", [{ name: "lookup" }]),
+  s.transcript(system(s.deliveredToB()[0].content), planner("这不是最终答复"), planner("tool call", [{ name: "lookup" }]),
     user("different turn"), planner("UNRELATED_LATEST_REPLY"));
   s.setState(B, IDLE);
   await s.stop();
@@ -300,6 +404,8 @@ test("挂起的等待跟随 replace_pending 替换信封，旧信封不会解除
   await s.waitForCount(1);
   const replacement = await s.send("replacement", { threadId, ifBusy: "replace_pending" });
   assert.equal(replacement.deliveryStatus, "replaced");
+  await s.send("替换件派发前的显式回信", { threadId, fromConversationId: B, to: A });
+  assert.equal(await s.activeWaiters(), 1);
   s.setState(B, IDLE);
   await s.stop();
   assert.equal(await s.activeWaiters(), 1);
@@ -335,6 +441,86 @@ test("保底轮询只在目标空闲后返回精确匹配的最终回复", async
   const result = await waiting;
   assert.equal(result.replyKind, "turn_completed");
   assert.equal(result.finalReply, "polling found this");
+});
+
+test("迟到 Stop 即使携带 fullyIdle:true，LS 仍运行时不能结算", async (t) => {
+  const s = await setup(t);
+  const { threadId } = await s.send("迟到的 Stop");
+  const waiting = s.beginWait(threadId);
+  await s.waitForCount(1);
+  s.transcript(system(s.deliveredToB()[0].content), planner("尚未真正结束"));
+  await s.stop();
+  assert.equal(await s.activeWaiters(), 1);
+  s.setState(B, IDLE);
+  await s.stop();
+  assert.equal((await waiting).finalReply, "尚未真正结束");
+});
+
+test("fullyIdle:false 屏障跨轮询和缺省 Stop 保留，只由明确的 true 解除", async (t) => {
+  const s = await setup(t, { queuePollIntervalMs: 25 });
+  const { threadId } = await s.send("同一次运行还有后续");
+  const waiting = s.beginWait(threadId);
+  await s.waitForCount(1);
+  await s.stop({ fullyIdle: false });
+  s.transcript(system(s.deliveredToB()[0].content), planner("中间正文"));
+  s.setState(B, IDLE);
+  await delay(110);
+  assert.equal(await s.activeWaiters(), 1, "LS 暂时空闲不能绕过屏障");
+  await s.hook({ hookEventName: "Stop" });
+  assert.equal(await s.activeWaiters(), 1, "缺省 fullyIdle 不能解除屏障");
+  s.transcript(system(s.deliveredToB()[0].content), planner("最终正文"));
+  await s.stop();
+  assert.equal((await waiting).finalReply, "最终正文");
+});
+
+test("同一 messageId 和 threadId 命中两个系统回合时，不返回其中任何一个", async (t) => {
+  const s = await setup(t);
+  const { threadId } = await s.send("重复转录");
+  const waiting = s.beginWait(threadId);
+  await s.waitForCount(1);
+  const input = system(s.deliveredToB()[0].content);
+  s.transcript(input, planner("第一份转录"), input, planner("重复转录"));
+  s.setState(B, IDLE);
+  await s.stop();
+  assert.equal(await s.activeWaiters(), 1);
+  const reply = await s.send("消除歧义的显式回信", { threadId, fromConversationId: B, to: A });
+  assert.equal((await waiting).messageId, reply.messageId);
+});
+
+test("同目标的并发等待共用在途核对，只读取一次转录", async (t) => {
+  const s = await setup(t);
+  const { threadId } = await s.send("共享同一份转录");
+  const transcript = s.transcript(system(s.deliveredToB()[0].content), planner("共享结果"));
+  s.setState(B, IDLE);
+  const original = s.fixture.host.callConversationService;
+  const release = Promise.withResolvers<void>();
+  let checks = 0;
+  s.fixture.host.callConversationService = async (method, body, signal) => {
+    if (method === "GetConversation") {
+      checks++;
+      await release.promise;
+    }
+    return original(method, body, signal);
+  };
+  const originalRead = fs.createReadStream;
+  let reads = 0;
+  const mock = t.mock.method(fs, "createReadStream", (...args: Parameters<typeof originalRead>) => {
+    if (args[0] === transcript) reads++;
+    return originalRead(...args);
+  });
+  syncBuiltinESMExports();
+  const waiters = [s.beginWait(threadId), s.beginWait(threadId), s.beginWait(threadId)];
+  try {
+    await s.waitForCount(3);
+    assert.equal(checks, 1);
+    release.resolve();
+    assert.deepEqual((await Promise.all(waiters)).map(({ finalReply }) => finalReply), ["共享结果", "共享结果", "共享结果"]);
+    assert.equal(reads, 1);
+  } finally {
+    release.resolve();
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("即使 Stop 已带着精确转录到达，也必须等实际派发确认", async (t) => {
@@ -392,7 +578,7 @@ test("wait_reply 的超时、参数、缺失线程与模型可见文案遵循锁
   assert.equal(await s.activeWaiters(), 0);
 });
 
-test("GatewayClient 给默认和最长等待分别保留 40 秒和 130 秒的 HTTP 时限", async (t) => {
+test("GatewayClient 的 HTTP 首次尝试不超过默认 30 秒和最长 120 秒的等待预算", async (t) => {
   const s = await setup(t);
   const { threadId } = await s.send("request with a recorded response");
   assert.ok(typeof threadId === "string");
@@ -408,7 +594,51 @@ test("GatewayClient 给默认和最长等待分别保留 40 秒和 130 秒的 HT
   const longest = await client.waitReply({ threadId, timeoutSec: 120 });
   assert.equal(longest.status, "replied");
   assert.equal(longest.status === "replied" && longest.messageId, reply.messageId);
-  assert.deepEqual(timeouts, [40_000, 130_000]);
+  assert.equal(timeouts.length, 2);
+  assert.ok(timeouts[0] <= 30_000 && timeouts[0] >= 29_000);
+  assert.ok(timeouts[1] <= 120_000 && timeouts[1] >= 119_000);
+});
+
+test("wait_reply 换握手只使用首次截止时间内的剩余秒数，超时仍返回 timed_out", async (t) => {
+  const { fixture, gateway } = await setup(t);
+  const attempted: number[] = [];
+  const bind = async (handler: (response: import("node:http").ServerResponse) => void) => {
+    const server = createServer((request, response) => {
+      let body = "";
+      request.setEncoding("utf8").on("data", (chunk: string) => { body += chunk; });
+      request.once("end", () => {
+        attempted.push(JSON.parse(body).timeoutSec);
+        handler(response);
+      });
+    }).listen(0, "127.0.0.1");
+    t.after(() => new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections();
+    }));
+    await once(server, "listening");
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    return address.port;
+  };
+  const newPort = await bind((response) => {
+    const timer = setTimeout(() => response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+      status: "timed_out", threadId: "thr_deadline", waitedSec: 1, nextStep: spec.templates['`wait_reply` (`timed_out`)'],
+    })), 900).unref();
+    response.once("close", () => clearTimeout(timer));
+  });
+  const oldPort = await bind((response) => {
+    setTimeout(() => {
+      publishHandshake(fixture.pluginDataDir, { ...gateway.handshake, port: newPort, token: "deadline-replacement-token" });
+      response.writeHead(401).end();
+    }, 500).unref();
+  });
+  publishHandshake(fixture.pluginDataDir, { ...gateway.handshake, port: oldPort });
+  const started = performance.now();
+  const result = await new GatewayClient(fixture.pluginDataDir).waitReply({ threadId: "thr_deadline", timeoutSec: 1 });
+  assert.equal(result.status, "timed_out");
+  assert.equal(attempted.length, 2);
+  assert.ok(attempted[0] <= 1 && attempted[1] > 0 && attempted[1] < 0.6, JSON.stringify(attempted));
+  assert.ok(performance.now() - started < 1_250);
 });
 
 test("Hook 和 wait_reply 路由校验写/读权限，HTTP 与 Stdio 客户端取消只清理对应等待器", async (t) => {

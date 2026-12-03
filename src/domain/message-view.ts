@@ -1,12 +1,12 @@
 import { createReadStream } from "node:fs";
+import { stat } from "node:fs/promises";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { z } from "zod";
 import { renderNextStep } from "../copy/agent-copy.js";
 import type { Redactor } from "../security/redaction.js";
 import type { Directory } from "./directory.js";
 import { DomainError } from "./errors.js";
-import { createTextFilter } from "./search.js";
+import { createTextFilter, createTextMatcher } from "./search.js";
 
 const stepNumber = z.int().nonnegative();
 const turnNumber = z.int().positive();
@@ -14,6 +14,10 @@ const charLimit = z.int().min(1).max(32_000);
 const COMPACT = "transcript.jsonl";
 const FULL = "transcript_full.jsonl";
 const PREVIEW_CHARS = 160;
+const MAX_TRANSCRIPT_FILE_BYTES = 64 * 1024 * 1024;
+const MAX_TRANSCRIPT_LINE_BYTES = 2 * 1024 * 1024;
+const REGEX_BATCH_CHARS = 512 * 1024;
+const REGEX_BATCH_TURNS = 512;
 
 export const messageViewInput = z.strictObject({
   conversation: z.string().trim().min(1),
@@ -82,29 +86,32 @@ function parseStep(line: string) {
   }
 }
 
+function turnInputKind({ type, row }: NonNullable<ReturnType<typeof parseStep>>): TranscriptTurn["inputKind"] | undefined {
+  if (type === "USER_INPUT" && row.source === "USER_EXPLICIT") return "user";
+  if (type === "SYSTEM_MESSAGE" && row.source === "SYSTEM") return "system";
+}
+
 const stringOrNull = (value: unknown) => typeof value === "string" ? value : null;
 const failure = /(?:^|_)(?:FAILED|FAILURE|ERROR)$/i;
 
-/** 按 JSONL 记录顺序返回未裁剪的回合；不依赖 Gateway、时钟或持久化状态。 */
-export async function parseTranscriptTurns(transcript: string | Iterable<string> | AsyncIterable<string>): Promise<TranscriptTurn[]> {
-  const turns: TranscriptTurn[] = [];
+async function* parseTurns(lines: Iterable<string> | AsyncIterable<string>): AsyncGenerator<TranscriptTurn> {
   const toolNames = new Set<string>();
+  let turnIndex = 0;
   let current: TranscriptTurn | undefined;
-  for await (const line of typeof transcript === "string" ? transcript.split(/\r?\n/) : transcript) {
+  for await (const line of lines) {
     const step = parseStep(line);
     if (!step) continue;
     const { stepIndex, type, row } = step;
     const at = stringOrNull(row.created_at);
-    const inputKind = type === "USER_INPUT" && row.source === "USER_EXPLICIT" ? "user"
-      : type === "SYSTEM_MESSAGE" && row.source === "SYSTEM" ? "system" : undefined;
+    const inputKind = turnInputKind(step);
     if (inputKind) {
+      if (current) yield current;
       toolNames.clear();
       current = {
-        turnIndex: turns.length + 1, stepRange: [stepIndex, stepIndex], startedAt: at, endedAt: at, model: null,
+        turnIndex: ++turnIndex, stepRange: [stepIndex, stepIndex], startedAt: at, endedAt: at, model: null,
         inputKind, input: stringOrNull(row.content) ?? "", toolNames: [], toolCallCount: 0,
         finalReply: null, finalReplyStepIndex: null, hasError: false, errorSteps: [],
       };
-      turns.push(current);
     }
     if (!current) continue;
     current.stepRange[1] = stepIndex;
@@ -118,6 +125,9 @@ export async function parseTranscriptTurns(transcript: string | Iterable<string>
     if (model?.trim()) current.model = model;
 
     const calls = row.tool_calls;
+    // 只有该回合最后一条 planner 回复可以是最终正文。
+    current.finalReply = null;
+    current.finalReplyStepIndex = null;
     if (Array.isArray(calls) && calls.length > 0) {
       current.toolCallCount += calls.length;
       for (const call of calls) {
@@ -131,6 +141,17 @@ export async function parseTranscriptTurns(transcript: string | Iterable<string>
       current.finalReplyStepIndex = current.finalReply === null ? null : stepIndex;
     }
   }
+  if (current) yield current;
+}
+
+/** 按 JSONL 记录顺序返回未裁剪的回合；不依赖 Gateway、时钟或持久化状态。 */
+export async function parseTranscriptTurns(transcript: string | Iterable<string> | AsyncIterable<string>): Promise<TranscriptTurn[]> {
+  return collectTurns(parseTurns(typeof transcript === "string" ? transcript.split(/\r?\n/) : transcript));
+}
+
+async function collectTurns(source: AsyncIterable<TranscriptTurn>): Promise<TranscriptTurn[]> {
+  const turns: TranscriptTurn[] = [];
+  for await (const turn of source) turns.push(turn);
   return turns;
 }
 
@@ -142,26 +163,78 @@ function logsDirectory(appDataDir: string, conversationId: string) {
 }
 
 async function* readLines(dir: string, file: typeof COMPACT | typeof FULL, signal?: AbortSignal) {
-  const stream = createReadStream(join(dir, file), { encoding: "utf8", signal });
-  const lines = createInterface({ input: stream, crlfDelay: Infinity });
+  const path = join(dir, file);
+  const fileLimit = () => new DomainError("TRANSCRIPT_LIMIT_EXCEEDED", `转录文件 ${file} 超过 64 MiB 上限`);
+  const lineLimit = () => new DomainError("TRANSCRIPT_LIMIT_EXCEEDED", `转录文件 ${file} 单行超过 2 MiB 上限`);
   try {
-    for await (const line of lines) {
-      signal?.throwIfAborted();
-      yield line;
+    signal?.throwIfAborted();
+    const info = await stat(path);
+    signal?.throwIfAborted();
+    if (!info.isFile()) throw new DomainError("INVALID_ARGUMENT", `转录路径不是普通文件：${file}`);
+    if (info.size > MAX_TRANSCRIPT_FILE_BYTES) throw fileLimit();
+    const stream = createReadStream(path, { signal });
+    let totalBytes = 0;
+    let parts: Buffer[] = [];
+    let lineBytes = 0;
+    try {
+      for await (const chunk of stream as AsyncIterable<Buffer>) {
+        signal?.throwIfAborted();
+        totalBytes += chunk.length;
+        // 也限制打开以后仍在追加的文件。
+        if (totalBytes > MAX_TRANSCRIPT_FILE_BYTES) throw fileLimit();
+        for (let start = 0; start < chunk.length;) {
+          const newline = chunk.indexOf(0x0a, start);
+          const end = newline === -1 ? chunk.length : newline;
+          lineBytes += end - start;
+          if (lineBytes > MAX_TRANSCRIPT_LINE_BYTES) throw lineLimit();
+          if (start < end) parts.push(chunk.subarray(start, end));
+          if (newline === -1) break;
+          const line = parts.length === 1 ? parts[0] : Buffer.concat(parts, lineBytes);
+          yield line.toString("utf8", 0, line.at(-1) === 0x0d ? line.length - 1 : line.length);
+          parts = [];
+          lineBytes = 0;
+          start = end + 1;
+        }
+      }
+      if (lineBytes) yield Buffer.concat(parts, lineBytes).toString("utf8");
+    } finally {
+      stream.destroy();
     }
   } catch (error) {
     if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
-  } finally {
-    lines.close();
-    stream.destroy();
   }
 }
 
-/** 供按信封匹配回合的调用方读取原始输入、最终回复及其步号；对外投影另行脱敏。 */
-export async function readTranscriptTurns(appDataDir: string, conversationId: string, signal?: AbortSignal): Promise<TranscriptTurn[]> {
+export function readCompactTranscriptLines(appDataDir: string, conversationId: string, signal?: AbortSignal) {
+  return readLines(logsDirectory(appDataDir, conversationId), COMPACT, signal);
+}
+
+/** Compact 和 Full 是同一转录的两种投影，只扫描第一个含有效回合的文件。 */
+export async function* iterateTranscriptTurns(appDataDir: string, conversationId: string, signal?: AbortSignal) {
   const dir = logsDirectory(appDataDir, conversationId);
-  const turns = await parseTranscriptTurns(readLines(dir, COMPACT, signal));
-  return turns.length ? turns : parseTranscriptTurns(readLines(dir, FULL, signal));
+  for (const file of [COMPACT, FULL] as const) {
+    let found = false;
+    for await (const turn of parseTurns(readLines(dir, file, signal))) {
+      found = true;
+      yield turn;
+    }
+    if (found) return;
+  }
+}
+
+export function readTranscriptTurns(appDataDir: string, conversationId: string, signal?: AbortSignal): Promise<TranscriptTurn[]> {
+  return collectTurns(iterateTranscriptTurns(appDataDir, conversationId, signal));
+}
+
+export async function hasTranscriptStart(appDataDir: string, conversationId: string, signal: AbortSignal): Promise<boolean> {
+  const dir = logsDirectory(appDataDir, conversationId);
+  for (const file of [COMPACT, FULL] as const) {
+    for await (const line of readLines(dir, file, signal)) {
+      const step = parseStep(line);
+      if (step && turnInputKind(step)) return true;
+    }
+  }
+  return false;
 }
 
 function noTranscript() {
@@ -188,17 +261,20 @@ function preview(text: string): string {
   return head.length === source.length ? head : takeChars(head, PREVIEW_CHARS - 1).text.trimEnd() + "…";
 }
 
-function withinBudget(turns: DialogueTurn[], remaining: number) {
-  const selected: DialogueTurn[] = [];
-  for (const turn of turns) {
-    if (remaining === 0 && (turn.input || turn.finalReply)) return { turns: selected, truncated: true };
-    const input = takeChars(turn.input, remaining);
-    const reply = takeChars(turn.finalReply ?? "", remaining - input.count);
-    remaining -= input.count + reply.count;
-    selected.push({ ...turn, input: input.text, finalReply: turn.finalReply === null ? null : reply.text });
-    if (input.text !== turn.input || reply.text !== (turn.finalReply ?? "")) return { turns: selected, truncated: true };
-  }
-  return { turns: selected, truncated: false };
+function turnBudget(remaining: number) {
+  const result = { turns: [] as DialogueTurn[], truncated: false };
+  return {
+    result,
+    add(turn: DialogueTurn) {
+      if (result.truncated) return;
+      if (remaining === 0 && (turn.input || turn.finalReply)) { result.truncated = true; return; }
+      const input = takeChars(turn.input, remaining);
+      const reply = takeChars(turn.finalReply ?? "", remaining - input.count);
+      remaining -= input.count + reply.count;
+      result.turns.push({ ...turn, input: input.text, finalReply: turn.finalReply === null ? null : reply.text });
+      result.truncated = input.text !== turn.input || reply.text !== (turn.finalReply ?? "");
+    },
+  };
 }
 
 function sliceStep(text: string, offset: number, limit: number) {
@@ -248,7 +324,8 @@ export async function readMessageView(params: MessageViewInput, source: ViewSour
   const { directory, appDataDir, redactText, signal } = source;
   const { conversation, mode = "outline", query, matchMode, turnRange, tail = 5, maxChars = 12_000,
     stepIndex, offset = 0, limit = 4_000 } = params;
-  const filter = mode === "turns" && query !== undefined ? createTextFilter(query, matchMode) : undefined;
+  const regex = mode === "turns" && query !== undefined && matchMode === "regex" ? createTextFilter(query, "regex") : undefined;
+  const substring = mode === "turns" && query !== undefined && !regex ? createTextMatcher(query) : undefined;
   const { id: conversationId, projectId, workspacePaths } = await directory.resolveConversation(conversation);
   const target = { conversationId, projectId };
   if (mode === "step") {
@@ -257,24 +334,56 @@ export async function readMessageView(params: MessageViewInput, source: ViewSour
     return { ...target, ...await readStep(dir, stepIndex, offset, limit, redactText, signal) };
   }
 
-  const turns = await readTranscriptTurns(appDataDir, conversationId, signal);
-  if (!turns.length) throw noTranscript();
-  const page = { ...target, workspacePaths, totalTurns: turns.length };
-  if (mode === "outline") return {
-    ...page,
-    turns: turns.map(({ input, finalReply, toolNames, finalReplyStepIndex, ...turn }) => ({
-      ...turn, inputPreview: preview(redactText(input)), finalReplyPreview: finalReply === null ? null : preview(redactText(finalReply)),
-    })),
-    nextStep: renderNextStep("read_conversation_messages_outline", { id: conversationId }),
-  };
+  const turns = iterateTranscriptTurns(appDataDir, conversationId, signal);
+  if (mode === "outline") {
+    const outline = [];
+    for await (const { input, finalReply, toolNames, finalReplyStepIndex, ...turn } of turns) {
+      outline.push({
+        ...turn, inputPreview: preview(redactText(input)), finalReplyPreview: finalReply === null ? null : preview(redactText(finalReply)),
+      });
+    }
+    if (!outline.length) throw noTranscript();
+    return {
+      ...target, workspacePaths, totalTurns: outline.length, turns: outline,
+      nextStep: renderNextStep("read_conversation_messages_outline", { id: conversationId }),
+    };
+  }
 
-  const selected = turnRange ? turns.slice(turnRange[0] - 1, turnRange[1]) : filter ? turns : turns.slice(-tail);
-  const dialogue = selected.map(({ input, finalReply, endedAt, toolCallCount, ...turn }) => ({
-    ...turn, input: redactText(input), finalReply: finalReply === null ? null : redactText(finalReply),
-  }));
-  // 在范围内查输入与最终回复；没有显式范围时，返回最近的 N 个命中回合。
-  const matches = filter ? await filter(dialogue, ({ input, finalReply }) => [input, finalReply ?? ""], signal) : dialogue;
-  const result = withinBudget(filter && !turnRange ? matches.slice(-tail) : matches, maxChars);
-  return { ...page, ...result, nextStep: renderNextStep(result.truncated
+  const budget = turnBudget(maxChars);
+  const lastMatches = new Map<number, DialogueTurn>();
+  const fields = ({ input, finalReply }: DialogueTurn) => [input, finalReply ?? ""];
+  const accept = (turn: DialogueTurn) => {
+    if (turnRange) budget.add(turn);
+    else {
+      lastMatches.set(turn.turnIndex, turn);
+      if (lastMatches.size > tail) lastMatches.delete(lastMatches.keys().next().value!);
+    }
+  };
+  const regexBatch: DialogueTurn[] = [];
+  let batchChars = 0;
+  const flushRegex = async () => {
+    if (!regex || !regexBatch.length) return;
+    for (const turn of await regex(regexBatch, fields, signal)) accept(turn);
+    regexBatch.length = 0;
+    batchChars = 0;
+  };
+  let totalTurns = 0;
+  for await (const { input, finalReply, endedAt, toolCallCount, ...turn } of turns) {
+    totalTurns++;
+    if (turnRange && (totalTurns < turnRange[0] || totalTurns > turnRange[1] || budget.result.truncated)) continue;
+    const dialogue = { ...turn, input: redactText(input), finalReply: finalReply === null ? null : redactText(finalReply) };
+    if (regex) {
+      regexBatch.push(dialogue);
+      batchChars += dialogue.input.length + (dialogue.finalReply?.length ?? 0);
+      if (batchChars >= REGEX_BATCH_CHARS || regexBatch.length >= REGEX_BATCH_TURNS) await flushRegex();
+    } else if (!substring || fields(dialogue).some(substring)) {
+      accept(dialogue);
+    }
+  }
+  if (!totalTurns) throw noTranscript();
+  await flushRegex();
+  for (const turn of lastMatches.values()) budget.add(turn);
+  const { result } = budget;
+  return { ...target, workspacePaths, totalTurns, ...result, nextStep: renderNextStep(result.truncated
     ? "read_conversation_messages_turns_truncated" : "read_conversation_messages_turns", { id: conversationId }) };
 }

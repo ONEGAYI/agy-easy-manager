@@ -1,5 +1,5 @@
-import { createHash, randomBytes } from "node:crypto";
-import { open, readdir } from "node:fs/promises";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { renderNextStep } from "../copy/agent-copy.js";
 import type { AntigravityHost } from "../host/antigravity-host.js";
@@ -8,16 +8,18 @@ import type { Directory } from "./directory.js";
 import { UUID, type ConversationSummary } from "./discovery-contract.js";
 import { DomainError } from "./errors.js";
 import { mailboxId, type Envelope, type ManageQueueAction, type SendMessageInput, type SendMessageResult } from "./mailbox-contract.js";
+import { hasTranscriptStart } from "./message-view.js";
 
 const ENVELOPE_MARKER = "[agy-easy-manager envelope]";
 const IDLE = "RUN_STATE_IDLE";
 const RUNNING = "RUN_STATE_RUNNING";
+const localDispatchOwners = new Set<string>();
 
 type Target = Pick<ConversationSummary, "id" | "projectId" | "runState">;
-type DispatchLock = { messageId?: string; dispatch?: Promise<void> };
+type DispatchLock = { dispatch?: Promise<void> };
 export type EnvelopeHeader = Pick<Envelope, "messageId" | "threadId" | "fromConversationId" | "hopCount">;
 export type EnvelopeEvent = Readonly<
-  | { type: "enqueued" | "dispatched" | "failed" | "cancelled"; envelope: Readonly<Envelope> }
+  | { type: "enqueued" | "dispatched" | "failed" | "delivery_unknown" | "cancelled"; envelope: Readonly<Envelope> }
   | { type: "replaced"; envelope: Readonly<Envelope>; replacementMessageId: string }
 >;
 type EnvelopeListener = (event: EnvelopeEvent) => void | Promise<void>;
@@ -55,28 +57,16 @@ function missingAsUndefined(error: unknown): undefined {
   return undefined;
 }
 
-function isTranscriptStep(line: string): boolean {
+function isDispatchOwnerAlive(ownerId: string): boolean {
+  const pid = Number(/^(\d+):/.exec(ownerId)?.[1]);
+  if (!Number.isInteger(pid) || pid < 1 || pid > 0x7fffffff) return false;
+  if (pid === process.pid) return localDispatchOwners.has(ownerId);
   try {
-    const row = JSON.parse(line) as { step_index?: number; type?: unknown } | null;
-    return row?.step_index !== undefined && Number.isSafeInteger(row.step_index) && row.step_index >= 0
-      && typeof row.type === "string" && row.type.length > 0;
-  } catch {
-    // JSONL 可能还在追加最后一行；单条损坏记录不算有效步骤。
-    return false;
-  }
-}
-
-async function hasTranscript(host: AntigravityHost, id: string, signal: AbortSignal): Promise<boolean> {
-  const file = await open(join(systemGeneratedDir(host, id), "logs", "transcript.jsonl")).catch(missingAsUndefined);
-  if (!file) return false;
-  try {
-    for await (const line of file.readLines()) {
-      signal.throwIfAborted();
-      if (isTranscriptStep(line)) return true;
-    }
-    return false;
-  } finally {
-    await file.close();
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // 权限不足不等于进程已退出；不能抢走其他 Gateway 仍在使用的队首。
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
   }
 }
 
@@ -100,15 +90,25 @@ type MailboxOptions = MailboxSafetyOptions & {
 };
 
 export class MailboxService {
+  readonly #ownerId = process.pid + ":" + randomUUID();
   readonly #locks = new Map<string, DispatchLock>();
   readonly #listeners = new Set<EnvelopeListener>();
 
   constructor(
     private readonly host: AntigravityHost,
-    private readonly directory: Pick<Directory, "resolveConversation" | "resolveProject">,
+    private readonly directory: Pick<Directory, "resolveConversation" | "resolveProject" | "getConversationRouting">,
     private readonly database: GatewayDatabase,
     private readonly options: MailboxOptions,
-  ) {}
+  ) {
+    if (!options.signal.aborted) {
+      localDispatchOwners.add(this.#ownerId);
+      options.signal.addEventListener("abort", () => localDispatchOwners.delete(this.#ownerId), { once: true });
+    }
+  }
+
+  recoverInterruptedDispatches(): void {
+    this.database.recoverInterruptedDispatches(isDispatchOwnerAlive, this.#nowIso());
+  }
 
   onEnvelopeEvent(listener: EnvelopeListener): () => void {
     this.#listeners.add(listener);
@@ -131,6 +131,10 @@ export class MailboxService {
     return (this.options.now ?? Date.now)();
   }
 
+  #nowIso(): string {
+    return new Date(this.#now()).toISOString();
+  }
+
   async #resolve(identifier: string): Promise<Target> {
     const { id, projectId, runState } = await this.directory.resolveConversation(identifier);
     this.options.signal.throwIfAborted();
@@ -141,7 +145,7 @@ export class MailboxService {
     const target = await this.#resolve(input.to);
     const { id, runState } = target;
     const { signal } = this.options;
-    if (runState !== RUNNING && !await hasTranscript(this.host, id, signal)) {
+    if (runState !== RUNNING && !await hasTranscriptStart(this.host.appDataDir, id, signal)) {
       throw new DomainError("UNINITIALIZED_CONVERSATION", "目标是 0 轮未初始化空会话，无法跨会话唤醒");
     }
     signal.throwIfAborted();
@@ -163,18 +167,27 @@ export class MailboxService {
     }
   }
 
-  async drainTarget(conversationId: string): Promise<void> {
+  async drainTarget(conversationId: string, canDispatch = () => true): Promise<void> {
     const id = conversationId.toLowerCase();
     const { signal } = this.options;
-    if (signal.aborted || !UUID.test(id) || this.#locks.has(id) || this.database.countQueuedEnvelopes(id) === 0) return;
+    if (signal.aborted || !UUID.test(id) || this.#locks.has(id)) return;
+    const head = this.database.getNextQueuedEnvelope(id);
+    if (!head) return;
     const lock: DispatchLock = {};
     this.#locks.set(id, lock);
     try {
-      const target = await this.#resolve(id);
-      if (target.runState !== IDLE || await hasUndelivered(this.host, id) || !await hasTranscript(this.host, id, signal)) return;
+      const target = await this.directory.getConversationRouting(id, signal);
       signal.throwIfAborted();
-      // 先等宿主给出空闲信号，再选队首；检查期间仍可撤回或替换待发信封。
-      const next = this.database.getNextQueuedEnvelope(id);
+      if (!target) {
+        for (const envelope of this.database.failQueuedEnvelopesForTarget(id, this.#nowIso())) this.#emit({ type: "failed", envelope });
+        return;
+      }
+      if (target.runState !== IDLE || await hasUndelivered(this.host, id)
+        || !await hasTranscriptStart(this.host.appDataDir, id, signal)) return;
+      signal.throwIfAborted();
+      if (!canDispatch()) return;
+      // 若检查期间队首已变，不沿用此轮空闲信号给另一封信。
+      const next = this.database.claimNextQueuedEnvelope(id, this.#ownerId, this.#nowIso(), head.messageId);
       if (next) await this.#dispatch(lock, next);
     } finally {
       this.#locks.delete(id);
@@ -206,10 +219,7 @@ export class MailboxService {
       }
       case "cancel": {
         const { envelopeId } = action;
-        if ([...this.#locks.values()].some(({ messageId }) => messageId === envelopeId)) {
-          throw new DomainError("ENVELOPE_NOT_CANCELLABLE", "信封正在派发，无法撤回", undefined, { status: "queued" });
-        }
-        const envelope = this.database.cancelQueuedEnvelope(envelopeId, new Date(this.#now()).toISOString());
+        const envelope = this.database.cancelQueuedEnvelope(envelopeId, this.#nowIso());
         this.#emit({ type: "cancelled", envelope });
         return { envelope };
       }
@@ -224,7 +234,7 @@ export class MailboxService {
     const createdAt = new Date(now).toISOString();
     const contentHash = createHash("sha256").update(content, "utf8").digest("hex");
 
-    const { envelope, position, busy, replaced, replacedEnvelopes } = this.database.withWriteLock(() => {
+    const { envelope, position, claimed, replaced, replacedEnvelopes } = this.database.withWriteLock(() => {
       const queuedCount = this.database.countQueuedEnvelopes(id);
       const busy = hostBusy || queuedCount > 0;
       if (busy && ifBusy === "reject") {
@@ -249,29 +259,30 @@ export class MailboxService {
         title, content, contentHash, hopCount, createdAt,
       };
       const inserted = busy && ifBusy === "replace_pending"
-        ? this.database.replacePendingEnvelope({
-          threadId, toConversationId: id, newEnvelope, inFlightMessageId: this.#locks.get(id)?.messageId,
-        })
+        ? this.database.replacePendingEnvelope({ threadId, toConversationId: id, newEnvelope })
         : { ...this.database.insertEnvelope(newEnvelope), replaced: false, replacedEnvelopes: [] };
       // 按替换后的有效信封计数；超限则连同线程、新信封和替换状态一并回滚。
       if (this.database.countRecentEnvelopesToTarget(id, new Date(now - rateWindowMs).toISOString()) > maxMessagesPerMinute) {
         throw new DomainError("RATE_LIMITED", "已达到目标 Conversation 的发信频率上限");
       }
-      return { ...inserted, busy };
+      // 空闲快路径也要在提交入队时认领；提交后任何实例看到的都是不可撤回的队首。
+      const claimed = busy ? undefined
+        : this.database.claimNextQueuedEnvelope(id, this.#ownerId, this.#nowIso(), inserted.envelope.messageId);
+      if (!busy && !claimed) throw new Error("Could not claim the newly queued envelope");
+      return { ...inserted, claimed };
     });
 
     const { messageId, threadId, hopCount } = envelope;
     const result = {
       messageId, threadId, targetConversationId: id, targetProjectId: projectId, targetRunState: runState, hopCount,
     };
-    // 发布在事务提交后；立即派发先占住信封，避免监听方撤回或替换在途信封。
-    if (!busy) lock!.messageId = messageId;
+    // 只在事务提交后发布事件。
     for (const prior of replacedEnvelopes) {
       this.#emit({ type: "replaced", envelope: prior, replacementMessageId: messageId });
     }
     this.#emit({ type: "enqueued", envelope });
-    if (!busy) {
-      await this.#dispatch(lock!, envelope);
+    if (claimed) {
+      await this.#dispatch(lock!, claimed);
       return {
         ...result, queuedCount: this.database.countQueuedEnvelopes(id), deliveryStatus: "dispatched",
         nextStep: renderNextStep("send_message_dispatched", { threadId }),
@@ -285,33 +296,37 @@ export class MailboxService {
   }
 
   #dispatch(lock: DispatchLock, envelope: Envelope): Promise<void> {
-    lock.messageId = envelope.messageId;
     return lock.dispatch = this.#deliver(envelope);
   }
 
   async #deliver({ messageId, threadId, fromConversationId, toConversationId, toProjectId, title, content, hopCount }: Envelope) {
     const { signal, onError } = this.options;
-    signal.throwIfAborted();
-    // 即使宿主没有及时响应取消，停机也须完成。未收到确认的在途信封记为失败，不重派。
+    // 即使宿主没有及时响应取消，停机也须完成。在途投递结果不明时绝不重派。
     const stopped = Promise.withResolvers<never>();
     const abort = () => stopped.reject(signal.reason);
     signal.addEventListener("abort", abort, { once: true });
     try {
-      const delivery = Promise.resolve().then(() => this.host.runAgentApi([
-        "send-message", ...(title ? ["--title", title] : []), toConversationId,
-        formatEnvelopeBody({ messageId, threadId, fromConversationId, hopCount }, content),
-      ], { projectId: toProjectId, signal }));
+      const delivery = Promise.resolve().then(() => {
+        signal.throwIfAborted();
+        return this.host.runAgentApi([
+          "send-message", ...(title ? ["--title", title] : []), toConversationId,
+          formatEnvelopeBody({ messageId, threadId, fromConversationId, hopCount }, content),
+        ], { projectId: toProjectId, signal });
+      });
       await Promise.race([delivery, stopped.promise]);
     } catch (error) {
-      const failed = this.database.markEnvelopeFailed(messageId, new Date(this.#now()).toISOString());
-      if (failed) this.#emit({ type: "failed", envelope: failed });
-      if (!signal.aborted) onError(error);
+      const type = signal.aborted ? "delivery_unknown" : "failed";
+      const unsettled = signal.aborted
+        ? this.database.markClaimedEnvelopeDeliveryUnknown(messageId, this.#nowIso())
+        : this.database.markClaimedEnvelopeFailed(messageId, this.#nowIso());
+      if (unsettled) this.#emit({ type, envelope: unsettled });
+      if (type === "failed") onError(error);
       throw new DomainError("DISPATCH_FAILED", "宿主未确认派发信封", undefined, { messageId, threadId });
     } finally {
       signal.removeEventListener("abort", abort);
     }
-    const dispatched = this.database.markEnvelopeDispatched(messageId, new Date(this.#now()).toISOString());
-    if (!dispatched) throw new Error("The in-flight envelope is no longer queued");
+    const dispatched = this.database.markClaimedEnvelopeDispatched(messageId, this.#nowIso());
+    if (!dispatched) throw new DomainError("DISPATCH_FAILED", "宿主未确认派发信封", undefined, { messageId, threadId });
     this.#emit({ type: "dispatched", envelope: dispatched });
   }
 

@@ -8,6 +8,9 @@ export const waitReplyInput = z.strictObject({
   timeoutSec: z.number().int().min(1).max(120).optional(),
 });
 
+// Stdio 对模型仍暴露整数秒；HTTP 传输用小数秒保留同一绝对截止时间。
+export const waitReplyRequest = waitReplyInput.extend({ timeoutSec: z.number().positive().max(120).optional() });
+
 const stepIndex = z.number().int().nonnegative();
 export const waitReplyResult = z.union([
   envelopeRecord.pick({

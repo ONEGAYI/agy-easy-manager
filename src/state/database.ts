@@ -19,6 +19,7 @@ const ENVELOPE_FIELDS = `message_id AS messageId, thread_id AS threadId, from_co
 type NewEnvelope = Pick<Envelope,
   "messageId" | "threadId" | "toConversationId" | "toProjectId" | "content" | "contentHash" | "hopCount" | "createdAt"
 > & { fromConversationId?: string; title?: string };
+export type ReplyEnvelope = Envelope & { dispatchedThroughHop: number | null; replacedBy: string | null };
 
 type DryRunTokenLookup = { tokenHash: string; now: string };
 type AuditLogInput = { action: string; actorConversationId?: string; targetIds: readonly string[]; detail: Record<string, unknown> };
@@ -67,7 +68,10 @@ const SCHEMA = `
     queue_order INTEGER,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    dispatched_at TEXT
+    dispatched_at TEXT,
+    dispatch_owner TEXT,
+    dispatched_through_hop INTEGER,
+    replaced_by TEXT
   );
   CREATE INDEX IF NOT EXISTS envelopes_status_idx ON envelopes(status);
   CREATE INDEX IF NOT EXISTS envelopes_target_order_idx ON envelopes(to_conversation_id, queue_order);
@@ -100,7 +104,15 @@ export class GatewayDatabase {
     this.#db = new DatabaseSync(join(pluginDataDir, "gateway.sqlite"));
     try {
       this.#db.exec(`${DEFAULT_BUSY_TIMEOUT}; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;`);
-      this.withWriteLock(() => this.#db.exec(SCHEMA));
+      this.withWriteLock(() => {
+        this.#db.exec(SCHEMA);
+        const columns = new Set(this.#db.prepare("PRAGMA table_info(envelopes)").all().map(({ name }) => name));
+        for (const [name, type] of [["dispatch_owner", "TEXT"], ["dispatched_through_hop", "INTEGER"], ["replaced_by", "TEXT"]]) {
+          if (!columns.has(name)) this.#db.exec(`ALTER TABLE envelopes ADD COLUMN ${name} ${type}`);
+        }
+        this.#db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS envelopes_claimed_target_idx
+          ON envelopes(to_conversation_id) WHERE status = 'dispatching'`);
+      });
     } catch (error) {
       this.#db.close();
       throw error;
@@ -164,23 +176,30 @@ export class GatewayDatabase {
     this.#activeDryRunToken(input);
   }
 
-  consumeDryRunToken({ tokenHash, targetSetHash, now }: DryRunTokenLookup & { targetSetHash: string }): void {
-    this.withWriteLock(() => {
-      const row = this.#activeDryRunToken({ tokenHash, now });
+  consumeDryRunToken({ tokenHash, targetSetHash, targetIds, now }: {
+    tokenHash: string; targetSetHash: string; targetIds: readonly string[]; now: () => number;
+  }): number {
+    return this.withWriteLock(() => {
+      const consumedAt = new Date(now()).toISOString();
+      const row = this.#activeDryRunToken({ tokenHash, now: consumedAt });
       if (row.target_set_hash !== targetSetHash) {
         throw new DomainError("DRY_RUN_TARGET_MISMATCH", "确认目标与预演目标集合不一致");
       }
       const { changes } = this.#db.prepare(
         "UPDATE dry_run_tokens SET consumed_at = ? WHERE token_hash = ? AND consumed_at IS NULL",
-      ).run(now, tokenHash);
+      ).run(consumedAt, tokenHash);
       if (Number(changes) !== 1) throw consumedDryRunToken();
+      return this.appendAuditLog({
+        action: "delete_conversation", targetIds, detail: { phase: "intent", status: "in_progress" },
+      }, consumedAt);
     });
   }
 
-  appendAuditLog({ action, actorConversationId, targetIds, detail }: AuditLogInput): void {
-    this.#db.prepare(
+  appendAuditLog({ action, actorConversationId, targetIds, detail }: AuditLogInput, createdAt = new Date().toISOString()): number {
+    const { lastInsertRowid } = this.#db.prepare(
       "INSERT INTO audit_logs (action, actor_conversation_id, target_ids_json, detail_json, created_at) VALUES (?, ?, ?, ?, ?)",
-    ).run(action, actorConversationId ?? null, JSON.stringify(targetIds), JSON.stringify(detail), new Date().toISOString());
+    ).run(action, actorConversationId ?? null, JSON.stringify(targetIds), JSON.stringify(detail), createdAt);
+    return Number(lastInsertRowid);
   }
 
   listAuditLogs({ action, limit = 100 }: { action?: string; limit?: number } = {}): AuditLog[] {
@@ -240,10 +259,22 @@ export class GatewayDatabase {
     `).all(threadId).map((row) => envelopeRecord.parse(row));
   }
 
+  listThreadEnvelopesForReply(threadId: string): ReplyEnvelope[] {
+    return this.#db.prepare(`
+      SELECT ${ENVELOPE_FIELDS}, dispatched_through_hop, replaced_by
+      FROM envelopes WHERE thread_id = ? ORDER BY hop_count, created_at, message_id
+    `).all(threadId).map((row) => ({
+      ...envelopeRecord.parse(row),
+      dispatchedThroughHop: row.dispatched_through_hop === null ? null : Number(row.dispatched_through_hop),
+      replacedBy: row.replaced_by === null ? null : String(row.replaced_by),
+    }));
+  }
+
   listQueuedEnvelopes({ conversationId }: { conversationId?: string } = {}): Envelope[] {
     const filter = conversationId === undefined ? "" : "AND to_conversation_id = ?";
     return this.#db.prepare(`
-      SELECT ${ENVELOPE_FIELDS} FROM envelopes WHERE status = 'queued' ${filter} ORDER BY queue_order, created_at, message_id
+      SELECT ${ENVELOPE_FIELDS} FROM envelopes WHERE status IN ('queued', 'dispatching') ${filter}
+      ORDER BY queue_order, created_at, message_id
     `).all(...(conversationId === undefined ? [] : [conversationId])).map((row) => envelopeRecord.parse(row));
   }
 
@@ -261,7 +292,8 @@ export class GatewayDatabase {
   }
 
   countQueuedEnvelopes(conversationId?: string): number {
-    const sql = "SELECT count(*) AS count FROM envelopes WHERE status = 'queued'";
+    // 未完成队列包含队首在途件，保持可见队长、排队位置与 busy 判定一致。
+    const sql = "SELECT count(*) AS count FROM envelopes WHERE status IN ('queued', 'dispatching')";
     return Number(conversationId === undefined ? this.#db.prepare(sql).get()?.count
       : this.#db.prepare(sql + " AND to_conversation_id = ?").get(conversationId)?.count);
   }
@@ -284,36 +316,81 @@ export class GatewayDatabase {
     });
   }
 
-  replacePendingEnvelope({ threadId, toConversationId, newEnvelope, inFlightMessageId }: {
+  replacePendingEnvelope({ threadId, toConversationId, newEnvelope }: {
     threadId: string;
     toConversationId: string;
     newEnvelope: Omit<NewEnvelope, "threadId" | "toConversationId">;
-    inFlightMessageId?: string;
   }) {
     return this.#write(() => {
       const replacedEnvelopes = this.#db.prepare(`
-        UPDATE envelopes SET status = 'replaced', updated_at = ?
-        WHERE thread_id = ? AND to_conversation_id = ? AND status = 'queued' AND message_id IS NOT ?
+        UPDATE envelopes SET status = 'replaced', updated_at = ?, replaced_by = ?
+        WHERE thread_id = ? AND to_conversation_id = ? AND status = 'queued'
         RETURNING ${ENVELOPE_FIELDS}
-      `).all(newEnvelope.createdAt, threadId, toConversationId, inFlightMessageId ?? null)
+      `).all(newEnvelope.createdAt, newEnvelope.messageId, threadId, toConversationId)
         .map((row) => envelopeRecord.parse(row));
       const inserted = this.insertEnvelope({ ...newEnvelope, threadId, toConversationId });
       return { ...inserted, replaced: replacedEnvelopes.length > 0, replacedEnvelopes };
     });
   }
 
-  markEnvelopeDispatched(messageId: string, dispatchedAt: string): Envelope | undefined {
-    return this.#setQueuedEnvelopeStatus(messageId, "dispatched", dispatchedAt);
+  claimNextQueuedEnvelope(conversationId: string, ownerId: string, claimedAt: string, expectedMessageId?: string): Envelope | undefined {
+    return this.#write(() => {
+      const row = this.#db.prepare(`
+        UPDATE envelopes SET status = 'dispatching', dispatch_owner = ?, updated_at = ?
+        WHERE message_id = (
+          SELECT message_id FROM envelopes WHERE to_conversation_id = ? AND status = 'queued'
+          ORDER BY queue_order, created_at, message_id LIMIT 1
+        ) AND (? IS NULL OR message_id = ?) AND NOT EXISTS (
+          SELECT 1 FROM envelopes WHERE to_conversation_id = ? AND status = 'dispatching'
+        )
+        RETURNING ${ENVELOPE_FIELDS}
+      `).get(ownerId, claimedAt, conversationId, expectedMessageId ?? null, expectedMessageId ?? null, conversationId);
+      return row && this.#touchEnvelopes([row], claimedAt)[0];
+    });
   }
 
-  markEnvelopeFailed(messageId: string, failedAt = new Date().toISOString()): Envelope | undefined {
-    return this.#setQueuedEnvelopeStatus(messageId, "failed", failedAt);
+  markClaimedEnvelopeDispatched(messageId: string, dispatchedAt: string): Envelope | undefined {
+    return this.#finishClaim(messageId, "dispatched", dispatchedAt);
+  }
+
+  markClaimedEnvelopeFailed(messageId: string, failedAt = new Date().toISOString()): Envelope | undefined {
+    return this.#finishClaim(messageId, "failed", failedAt);
+  }
+
+  markClaimedEnvelopeDeliveryUnknown(messageId: string, stoppedAt: string): Envelope | undefined {
+    return this.#finishClaim(messageId, "delivery_unknown", stoppedAt);
+  }
+
+  recoverInterruptedDispatches(isOwnerAlive: (ownerId: string) => boolean, recoveredAt: string): void {
+    this.#write(() => {
+      const owners = this.#db.prepare("SELECT DISTINCT dispatch_owner FROM envelopes WHERE status = 'dispatching'").all();
+      const recover = this.#db.prepare(`
+        UPDATE envelopes SET status = 'delivery_unknown', dispatch_owner = NULL, updated_at = ?
+        WHERE status = 'dispatching' AND dispatch_owner IS ?
+        RETURNING thread_id
+      `);
+      for (const { dispatch_owner: ownerId } of owners) {
+        if (typeof ownerId === "string" && isOwnerAlive(ownerId)) continue;
+        for (const { thread_id } of recover.all(recoveredAt, ownerId)) this.#touchThread(String(thread_id), recoveredAt);
+      }
+    });
+  }
+
+  failQueuedEnvelopesForTarget(conversationId: string, failedAt: string): Envelope[] {
+    return this.#write(() => this.#touchEnvelopes(this.#db.prepare(`
+      UPDATE envelopes SET status = 'failed', updated_at = ?
+      WHERE to_conversation_id = ? AND status = 'queued'
+      RETURNING ${ENVELOPE_FIELDS}
+    `).all(failedAt, conversationId), failedAt));
   }
 
   cancelQueuedEnvelope(messageId: string, cancelledAt = new Date().toISOString()): Envelope {
     return this.#write(() => {
-      const cancelled = this.#setQueuedEnvelopeStatus(messageId, "cancelled", cancelledAt);
-      if (cancelled) return cancelled;
+      const cancelled = this.#db.prepare(`
+        UPDATE envelopes SET status = 'cancelled', updated_at = ?
+        WHERE message_id = ? AND status = 'queued' RETURNING ${ENVELOPE_FIELDS}
+      `).get(cancelledAt, messageId);
+      if (cancelled) return this.#touchEnvelopes([cancelled], cancelledAt)[0];
       const row = this.#db.prepare("SELECT status FROM envelopes WHERE message_id = ?").get(messageId);
       if (!row) throw new DomainError("NOT_FOUND", "未找到 Envelope");
       throw new DomainError("ENVELOPE_NOT_CANCELLABLE", "只能撤回尚未派发的排队信封", undefined, { status: String(row.status) });
@@ -345,17 +422,23 @@ export class GatewayDatabase {
     this.#db.prepare("UPDATE mailbox_threads SET updated_at = max(updated_at, ?) WHERE thread_id = ?").run(time, threadId);
   }
 
-  #setQueuedEnvelopeStatus(messageId: string, status: Extract<EnvelopeStatus, "dispatched" | "failed" | "cancelled">, time: string) {
+  #finishClaim(messageId: string, status: Extract<EnvelopeStatus, "dispatched" | "failed" | "delivery_unknown">, time: string) {
     return this.#write(() => {
       const row = this.#db.prepare(`
-        UPDATE envelopes SET status = ?, updated_at = ?, dispatched_at = ?
-        WHERE message_id = ? AND status = 'queued' RETURNING ${ENVELOPE_FIELDS}
-      `).get(status, time, status === "dispatched" ? time : null, messageId);
-      if (!row) return undefined;
-      const envelope = envelopeRecord.parse(row);
-      this.#touchThread(envelope.threadId, time);
-      return envelope;
+        UPDATE envelopes SET status = ?, updated_at = ?, dispatched_at = ?, dispatch_owner = NULL,
+          dispatched_through_hop = CASE WHEN ? = 'dispatched' THEN (
+            SELECT max(prior.hop_count) FROM envelopes AS prior WHERE prior.thread_id = envelopes.thread_id
+          ) END
+        WHERE message_id = ? AND status = 'dispatching' RETURNING ${ENVELOPE_FIELDS}
+      `).get(status, time, status === "dispatched" ? time : null, status, messageId);
+      return row && this.#touchEnvelopes([row], time)[0];
     });
+  }
+
+  #touchEnvelopes(rows: unknown[], time: string): Envelope[] {
+    const envelopes = rows.map((row) => envelopeRecord.parse(row));
+    for (const threadId of new Set(envelopes.map((envelope) => envelope.threadId))) this.#touchThread(threadId, time);
+    return envelopes;
   }
 
   #write<T>(operation: () => T): T {

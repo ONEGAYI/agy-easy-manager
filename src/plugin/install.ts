@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import {
-  copyFileSync, cpSync, globSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
+  closeSync, copyFileSync, cpSync, fstatSync, globSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync,
+  realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { PACKAGE_NAME } from "../version.js";
 import { createPluginManifests, SIDECAR_DIR, SIDECAR_MANIFEST } from "./manifest.js";
 
 export type InstallStep = "sidecar-withdrawn" | "runtime-synced" | "manifests-written" | "verified" | "sidecar-published";
@@ -25,6 +27,8 @@ type RuntimePackage = {
 type LockedPackage = { version: string; dev?: boolean; optional?: boolean };
 
 const entrypoints = ["gateway", "mcp", "hooks"].map((dir) => join(dir, "cli.js"));
+const INSTALL_LOCK_TIMEOUT_MS = 3_000;
+const lockSleep = new Int32Array(new SharedArrayBuffer(4));
 
 function readJson<T>(path: string): T {
   return JSON.parse(readFileSync(path, "utf8")) as T;
@@ -42,16 +46,70 @@ function within(parent: string, path: string): boolean {
   return !isAbsolute(fromParent) && fromParent !== ".." && !fromParent.startsWith(".." + sep);
 }
 
-function assertTarget(repoRoot: string, target: string, includeProdDependencies: boolean): void {
+function normalizePath(path: string): string {
+  const absolute = resolve(path);
+  if (lstatSync(absolute, { throwIfNoEntry: false })) return realpathSync(absolute);
+  return join(normalizePath(dirname(absolute)), basename(absolute));
+}
+
+function assertTargetPath(repoRoot: string, target: string): void {
   if (!relative(repoRoot, target)
+    || dirname(target) === target
     || ["src", "dist", "node_modules"].some((dir) => within(join(repoRoot, dir), target))
     || ["dist", "node_modules"].some((dir) => within(join(target, dir), repoRoot))) {
     throw new Error("安装目标不能覆盖仓库或位于仓库的源码、编译产物或依赖目录内：" + target);
   }
+}
+
+function validateTarget(target: string, includeProdDependencies: boolean): boolean {
+  const directory = lstatSync(target, { throwIfNoEntry: false });
+  if (!directory) return false;
+  if (!directory.isDirectory()) throw new Error("安装目标不是普通目录：" + target);
+  if (!readdirSync(target).length) return false;
+  const manifest = join(target, "plugin.json");
+  let owned = false;
+  if (lstatSync(manifest, { throwIfNoEntry: false })?.isFile()) {
+    try {
+      owned = readJson<{ name?: unknown } | null>(manifest)?.name === PACKAGE_NAME;
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+  }
+  if (!owned) throw new Error("安装目标非空且不属于 agy-easy-manager：" + target);
+
   for (const dir of ["dist", "rules", "sidecars", SIDECAR_DIR, ...(includeProdDependencies ? ["node_modules"] : [])]) {
     const path = join(target, dir);
     const existing = lstatSync(path, { throwIfNoEntry: false });
     if (existing && !existing.isDirectory()) throw new Error("安装路径不是普通目录：" + path);
+  }
+  return true;
+}
+
+function withInstallLock(target: string, operation: () => void): void {
+  const parent = dirname(target);
+  mkdirSync(parent, { recursive: true });
+  const lockPath = join(parent, "." + basename(target) + ".agy-easy-manager-install.lock");
+  const deadline = performance.now() + INSTALL_LOCK_TIMEOUT_MS;
+  let fd: number;
+  while (true) {
+    try {
+      fd = openSync(lockPath, "wx", 0o600);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) throw new Error("安装锁等待超时；另一进程正在安装，或需核对遗留锁：" + lockPath);
+      Atomics.wait(lockSleep, 0, 0, Math.min(remaining, 25));
+    }
+  }
+  const identity = fstatSync(fd, { bigint: true });
+  try {
+    writeFileSync(fd, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }) + "\n");
+    operation();
+  } finally {
+    closeSync(fd);
+    const current = lstatSync(lockPath, { throwIfNoEntry: false, bigint: true });
+    if (current?.dev === identity.dev && current.ino === identity.ino) unlinkSync(lockPath);
   }
 }
 
@@ -88,6 +146,14 @@ function writeFileAtomically(path: string, contents: string): void {
 }
 
 export function installPlugin({ targetDir, repoRoot, onStep, includeProdDependencies = true }: InstallPluginOptions): void {
+  const target = normalizePath(targetDir);
+  const source = normalizePath(repoRoot);
+  assertTargetPath(source, target);
+  withInstallLock(target, () => installLocked(target, source, includeProdDependencies, onStep));
+}
+
+function installLocked(target: string, repoRoot: string, includeProdDependencies: boolean, onStep: InstallPluginOptions["onStep"]): void {
+  const upgrading = validateTarget(target, includeProdDependencies);
   const sourceDist = join(repoRoot, "dist");
   const runtimeFiles = new Set([
     ...entrypoints,
@@ -102,9 +168,9 @@ export function installPlugin({ targetDir, repoRoot, onStep, includeProdDependen
   const packages = includeProdDependencies ? productionPackages(repoRoot) : [];
   const { files, sidecar } = createPluginManifests(version);
 
-  mkdirSync(resolve(targetDir), { recursive: true });
-  const target = realpathSync(targetDir);
-  assertTarget(realpathSync(repoRoot), target, includeProdDependencies);
+  mkdirSync(target, { recursive: true });
+  // 新目录先建立归属；首次复制中断后，下一次安装仍能识别并接手。
+  if (!upgrading) writeFileAtomically(join(target, "plugin.json"), files["plugin.json"]);
   const sidecarPath = join(target, SIDECAR_MANIFEST);
   rmSync(sidecarPath, { force: true });
   onStep?.("sidecar-withdrawn");
@@ -133,7 +199,9 @@ export function installPlugin({ targetDir, repoRoot, onStep, includeProdDependen
   }
   onStep?.("runtime-synced");
 
-  for (const [path, contents] of Object.entries(files)) writeFileAtomically(join(target, path), contents);
+  for (const [path, contents] of Object.entries(files)) {
+    if (upgrading || path !== "plugin.json") writeFileAtomically(join(target, path), contents);
+  }
   onStep?.("manifests-written");
   requireFiles(target, ["package.json", ...Object.keys(files)]);
   requireFiles(targetDist, runtimeFiles);

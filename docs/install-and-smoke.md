@@ -12,10 +12,20 @@
 npm run install-plugin -- --target "./out/plugin-preview"
 ```
 
-覆盖安装先撤下旧 `sidecar.json`，再替换目标下的 `dist/` 和 `node_modules/`。运行时代码、依赖、清单和规则校验完毕后，才在同目录原子发布新 `sidecar.json`；如果中途失败，修正报错后重新运行安装即可。
+安装目标必须不存在、为空，或已有 `name` 为 `agy-easy-manager` 的 `plugin.json`。覆盖安装先撤下旧 `sidecar.json`，再替换 `dist/` 和 `node_modules/`，校验完运行时与清单后才原子发布新的 `sidecar.json`。同一目标一次只能由一个安装进程写入；如果进程异常退出留下锁，核实父目录中的锁文件所记录的 PID 和启动时间，确认安装进程已结束后再清理该锁并重试。
 
 ## 手动验证真实宿主
 
-在已注入 `ANTIGRAVITY_LS_ADDRESS`、`ANTIGRAVITY_CSRF_TOKEN` 和 `ANTIGRAVITY_AGENTAPI_EXE` 的 Antigravity 宿主环境中运行 `npm run smoke:real-host`。它使用临时数据目录和一个不绑定 Project 的 `flash_lite` 测试会话，读取 `outline` 和 `turns` 后，经 Dry-Run 和确认令牌删除该会话。若宿主故障导致清理未完成，输出会给出该次烟测的唯一标记，供手工核对。
+优先复用已运行的托管 Sidecar。启用插件和 Sidecar 后，把 `--plugin-dir` 指向已安装插件，把 `--plugin-data` 指向 Sidecar 的 `PLUGIN_DATA`（包含 `gateway.json`，不需要打开或复制该文件）：
+
+```sh
+npm run smoke:real-host -- --plugin-dir "<插件目录>" --plugin-data "<PLUGIN_DATA>" --project-a "<Project A ID>" --project-b "<Project B ID>"
+```
+
+已在宿主环境中设置 `PLUGIN_ROOT` 和 `PLUGIN_DATA` 时，可以省略这两个目录参数。没有托管握手时，脚本会从已注入 `ANTIGRAVITY_LS_ADDRESS`、`ANTIGRAVITY_CSRF_TOKEN` 和 `ANTIGRAVITY_AGENTAPI_EXE` 的宿主环境启动独立沙盒；也可以传入 `--sandbox` 强制使用临时数据目录。
+
+省略 Project 参数时，脚本优先选择两个不同的 Project。如果可用项目不足，则退回双会话验证，并明确提示这次未验证跨项目路由。脚本创建两个带各自唯一 `metadata.tags` 的 `flash_lite` 会话，从 A 派发信封唤醒 B，等到对应回执，再读完整 `outline`、定位 `turns` 的最终回复并拼接 L2 `step` 分片。最后逐一核对精确 ID、Project 和创建标签，经 Dry-Run 与确认令牌清理。
+
+创建响应丢失时，脚本会在 10 秒内按创建标签反复核对，包括归档会话。若仍不能确认，stderr 会列出 Project、`metadata.tags` 和已知的精确 ID。按这些信息查询；只有核对到同一次烟测的会话，才手工执行 Dry-Run 和确认删除。
 
 `npm test` 只使用临时插件和 Fake LS，不运行真宿主烟测。

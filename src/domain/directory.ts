@@ -13,8 +13,12 @@ import { normalizeWorkspacePaths, readWorkspacePaths, workspaceBasename } from "
 const LS_PAGE_SIZE = 100;
 const LS_MAX_PAGES = 20;
 const WORKSPACE_BATCH_SIZE = 8;
-const LABELLED_ID = new RegExp("\\bConversation ID\\s*:\\s*[<`\"]?(" + UUID_SOURCE + ")\\b", "gi");
-const EMBEDDED_ID = new RegExp("\\b(" + UUID_SOURCE + ")\\b", "gi");
+const GUI_LABEL = new RegExp(
+  '^(?:@\\[conversation(?::[^\\]\\r\\n]+)?\\][ \\t]*)?Conversation ID[ \\t]*:[ \\t]*(?:('
+  + UUID_SOURCE + ')|<(' + UUID_SOURCE + ')>|"(' + UUID_SOURCE + ')")[ \\t]*(?:,[ \\t]*Title:[^\\r\\n]*)?$', "i",
+);
+const GUI_MENTION = new RegExp("^@\\[conversation\\][ \\t]+(?:[^\\r\\n]*[ \\t]+)?\\((" + UUID_SOURCE + ")\\)$", "i");
+const MULTIPLE_GUI_IDS = new RegExp("^@\\[conversation\\][ \\t]+" + UUID_SOURCE + "(?:[ \\t]+" + UUID_SOURCE + ")+$", "i");
 const hostPage = z.object({
   conversations: z.array(hostConversation).max(LS_PAGE_SIZE).default([]),
   nextPageToken: z.string().optional(),
@@ -30,12 +34,13 @@ function projectOf(conversation: HostConversation): string {
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 
 function lookupKey(identifier: string) {
-  const value = identifier.trim().toLowerCase();
-  const labels = [...identifier.matchAll(LABELLED_ID)];
-  const mentions = /@\[conversation\]/i.test(identifier) ? [...identifier.matchAll(EMBEDDED_ID)] : [];
-  const ids = new Set((labels.length ? labels : mentions).map(([, id]) => id.toLowerCase()));
-  if (ids.size > 1) throw new DomainError("INVALID_ARGUMENT", "请传入一个明确的 Conversation ID");
-  const referenceId = ids.values().next().value;
+  const trimmed = identifier.trim();
+  const value = trimmed.toLowerCase();
+  const label = GUI_LABEL.exec(trimmed);
+  const referenceId = (label?.[1] ?? label?.[2] ?? label?.[3] ?? GUI_MENTION.exec(trimmed)?.[1])?.toLowerCase();
+  if (!referenceId && MULTIPLE_GUI_IDS.test(trimmed)) {
+    throw new DomainError("INVALID_ARGUMENT", "请传入一个明确的 Conversation ID");
+  }
   return { value, referenceId, id: referenceId ?? (UUID.test(value) ? value : undefined) };
 }
 
@@ -107,7 +112,7 @@ export class Directory {
       && (!tags || tags.every((tag) => item.metadata?.tags?.includes(tag))));
     if (!exact && filter) {
       const addressed = key?.value ? await this.#matchConversation(matches, key.value, aliases) : undefined;
-      matches = addressed?.byPrefix ? [addressed.item] : await filter(matches, (item) =>
+      matches = addressed && key && hasPrefix(addressed.id.toLowerCase(), key.value) ? [addressed] : await filter(matches, (item) =>
         matchMode === "regex" ? [...conversationText(item), item.id] : conversationText(item), this.options.signal);
     }
     // 按不可变 ID 做 keyset 分页，不依赖 LS 行序或上一页锚点仍存在。
@@ -125,9 +130,9 @@ export class Directory {
     const key = lookupKey(identifier);
     if (!key.value) throw new DomainError("INVALID_ARGUMENT", "Conversation 标识不能为空");
     const aliases = this.#aliases();
-    const addressed = key.id ? await this.#getById(key.id) : (await this.#matchConversation(
+    const addressed = key.id ? await this.#getById(key.id) : await this.#matchConversation(
       await this.#listFromHost({ includeArchived: true }), key.value, aliases,
-    ))?.item;
+    );
     if (!addressed) throw new DomainError("NOT_FOUND", "未找到 Conversation");
     const [summary] = await this.#summarizeConversations([addressed], aliases);
     return summary;
@@ -278,15 +283,15 @@ export class Directory {
   }
 
   async #matchConversation(rows: HostConversation[], value: string, aliases: ProjectAliasRecord[]) {
-    const prefixes = UUID.test(value) ? [] : rows.filter(({ id }) => hasPrefix(id.toLowerCase(), value));
-    const matches = prefixes.length ? prefixes
-      : rows.filter((item) => conversationText(item).some((field) => field.toLowerCase() === value));
+    const matches = [...new Map(rows.filter((item) => hasPrefix(item.id.toLowerCase(), value)
+      || conversationText(item).some((field) => field.toLowerCase() === value))
+      .map((item) => [item.id.toLowerCase(), item])).values()];
     if (matches.length > 1) {
       const candidates = (await this.#summarizeConversations(matches, aliases)).map(({ id, title, projectId, workspacePaths }) =>
         ({ id, title, projectId, workspacePaths }));
       throw new DomainError("AMBIGUOUS_CONVERSATION", "匹配多个 Conversation；请使用精确 UUID", candidates);
     }
-    return matches.length === 1 ? { item: matches[0], byPrefix: prefixes.length === 1 } : undefined;
+    return matches[0];
   }
 
   async #summarizeConversations(rows: readonly HostConversation[], aliases: ProjectAliasRecord[]): Promise<ConversationSummary[]> {

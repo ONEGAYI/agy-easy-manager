@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -10,10 +12,55 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ErrorCode, isJSONRPCErrorResponse, isJSONRPCResultResponse, type JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { startGateway, type RunningGateway } from "#app/gateway/server";
+import { publishHandshake } from "#app/gateway/handshake";
 import { GatewayClient } from "#app/mcp/gateway-client";
 import { createMcpServer } from "#app/mcp/server";
+import { createRedactor } from "#app/security/redaction";
 import { readAgentCopySpec } from "./fixtures/agent-copy-spec.js";
 import { assertNoCsrf, createFakeAntigravityHost, FAKE_CSRF_TOKEN } from "./fixtures/fake-antigravity-host.js";
+
+test("同一脱敏器按完整较长凭证优先匹配，并忽略空值", () => {
+  const redact = createRedactor(["short.token", undefined, "", "short.token+long", "auth[secret]", "abc", "bcdef"]);
+  assert.equal(redact.text("short.token+long / short.token / auth[secret]"), "[REDACTED] / [REDACTED] / [REDACTED]");
+  assert.equal(redact.text("abcdef"), "a[REDACTED]");
+});
+
+test("GatewayClient 与 MCP 的错误日志兜底脱敏当前握手 Bearer 和环境 CSRF", async (t) => {
+  const fixture = await createFakeAntigravityHost();
+  const bearer = "fake-handshake-bearer";
+  const raw = bearer + " / " + FAKE_CSRF_TOKEN;
+  const safe = "[REDACTED] / [REDACTED]";
+  const previous = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  process.env.ANTIGRAVITY_CSRF_TOKEN = FAKE_CSRF_TOKEN;
+  const server = createServer((request, response) => {
+    request.resume();
+    const error = request.url !== "/v1/projects";
+    response.writeHead(error ? 409 : 200, { "Content-Type": "application/json" }).end(JSON.stringify(error
+      ? { error: raw, code: "AMBIGUOUS_CONVERSATION", candidates: [{ label: raw }] }
+      : { projects: [{ projectId: "project1", defaultName: raw, aliases: [], workspacePaths: [], conversationCount: 1 }] }));
+  }).listen(0, "127.0.0.1");
+  t.after(async () => {
+    if (previous === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+    else process.env.ANTIGRAVITY_CSRF_TOKEN = previous;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await fixture.close();
+  });
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  mkdirSync(fixture.pluginDataDir, { recursive: true });
+  publishHandshake(fixture.pluginDataDir, {
+    host: "127.0.0.1", port: address.port, token: bearer, version: "0.1.0", pid: process.pid, startedAt: new Date().toISOString(),
+  });
+  const client = new GatewayClient(fixture.pluginDataDir);
+  assert.equal((await client.listProjects()).projects[0].defaultName, safe);
+  await assert.rejects(client.listConversations(), { message: safe, candidates: [{ label: safe }] });
+  const logs = t.mock.method(console, "error", () => {});
+  createMcpServer(client).onerror?.(new Error(raw));
+  const written = String(logs.mock.calls[0]?.arguments[0]);
+  assert.match(written, /\[REDACTED\] \/ \[REDACTED\]/);
+  assert.ok(!written.includes(bearer) && !written.includes(FAKE_CSRF_TOKEN));
+});
 
 test("Stdio MCP、真实 Gateway、SQLite 与本地 LS 构成 T1 闭环", async (t) => {
   const fixture = await createFakeAntigravityHost();

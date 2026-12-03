@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { parseTranscriptTurns, readTranscriptTurns } from "#app/domain/message-view";
+import { parseTranscriptTurns, readMessageView, readTranscriptTurns } from "#app/domain/message-view";
 import { startGateway, type RunningGateway } from "#app/gateway/server";
 import { readAgentCopySpec } from "./fixtures/agent-copy-spec.js";
 import { assertNoCsrf, createFakeAntigravityHost, createFixtureDirectories, FAKE_CSRF_TOKEN } from "./fixtures/fake-antigravity-host.js";
@@ -306,4 +306,25 @@ test("T6 可复用未裁剪回合与步号，且读取入口拒绝不安全的 C
   for (const unsafe of ["..", "../channel-123", "channel-123\\other", "channel-123\n"]) {
     await assert.rejects(readTranscriptTurns(appDataDir, unsafe), { code: "INVALID_ARGUMENT" });
   }
+});
+
+test("转录拒绝超大单行与超大文件；L2 命中首行也不能绕过文件上限", async (t) => {
+  const { appDataDir, remove } = createFixtureDirectories();
+  t.after(remove);
+  const row = { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT" };
+  writeTranscripts(appDataDir, TARGET, [JSON.stringify({ ...row, content: "界".repeat(1_000_000) })]);
+  await assert.rejects(readTranscriptTurns(appDataDir, TARGET), { code: "TRANSCRIPT_LIMIT_EXCEEDED", message: /单行.*上限/ });
+
+  writeTranscripts(appDataDir, TARGET, [JSON.stringify(row)], [JSON.stringify(row), ""]);
+  truncateSync(join(appDataDir, "brain", TARGET, ".system_generated", "logs", "transcript_full.jsonl"), 65 * 1024 * 1024);
+  const source = {
+    appDataDir, redactText: (text: string) => text,
+    directory: { resolveConversation: async () => ({
+      id: TARGET, projectId: PROJECT, workspacePaths: [], title: "", summary: "", projectAliases: [],
+      runState: null, archived: false, pinned: false, starred: false, metadataTags: [], annotationTags: [],
+      conversationGroupId: null, updateTime: null,
+    }) },
+  };
+  await assert.rejects(readMessageView({ conversation: TARGET, mode: "step", stepIndex: 0 }, source),
+    { code: "TRANSCRIPT_LIMIT_EXCEEDED", message: /文件.*上限/ });
 });

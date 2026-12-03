@@ -5,7 +5,7 @@ const cliText = z.string().refine((value) => value.isWellFormed() && !value.incl
 const selector = cliText.trim().min(1);
 const recordIdPattern = /^[A-Za-z0-9_-]{1,128}$/;
 export const mailboxId = z.string().regex(recordIdPattern);
-export const envelopeStatus = z.enum(["queued", "dispatched", "failed", "cancelled", "replaced"]);
+export const envelopeStatus = z.enum(["queued", "dispatching", "dispatched", "delivery_unknown", "failed", "cancelled", "replaced"]);
 
 export const sendMessageInput = z.strictObject({
   to: selector,

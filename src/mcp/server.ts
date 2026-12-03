@@ -13,7 +13,6 @@ import { manageQueueAction, manageQueueInput, sendMessageInput } from "../domain
 import { messageViewInput } from "../domain/message-view.js";
 import { createTextMatcher } from "../domain/search.js";
 import { waitReplyInput } from "../domain/wait-reply-contract.js";
-import { createRedactor } from "../security/redaction.js";
 import { PACKAGE_NAME, VERSION } from "../version.js";
 import type { GatewayClient } from "./gateway-client.js";
 
@@ -79,13 +78,12 @@ function hasManual(name: string): name is ToolName {
 }
 
 export function createMcpServer(client: GatewayClient): Server {
-  const redact = createRedactor();
   const server = new Server({ name: PACKAGE_NAME, version: VERSION }, { capabilities: { tools: {} } });
-  server.onerror = (error) => console.error(redact.details(error));
+  server.onerror = (error) => console.error(client.redactor().details(error));
   server.setRequestHandler(ListToolsRequestSchema, () => ({ tools }));
 
   function jsonResult(payload: object, isError?: true): CallToolResult {
-    const text = redact.json(payload);
+    const text = client.redactor().json(payload);
     return {
       content: [{ type: "text", text }],
       structuredContent: JSON.parse(text) as Record<string, unknown>,
@@ -132,7 +130,7 @@ export function createMcpServer(client: GatewayClient): Server {
         const { tool } = parsed.data;
         if (tool !== undefined && !hasManual(tool)) return invalidArgument("help");
         const text = tool === undefined ? HELP_INDEX : HELP_MANUALS[tool];
-        return { content: [{ type: "text", text: redact.text(text) }] };
+        return { content: [{ type: "text", text: client.redactor().text(text) }] };
       }
       case "gateway_status": {
         if (!inputs.gateway_status.safeParse(args).success) return invalidArgument("gateway_status");

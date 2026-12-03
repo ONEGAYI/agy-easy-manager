@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { GatewayDatabase } from "#app/state/database";
 import { createFixtureDirectories } from "./fixtures/fake-antigravity-host.js";
 
-test("Gateway 状态库建立五张表、使用 WAL 并在重新打开后保留计数", (t) => {
+test("Gateway 状态库建立五张表、使用 WAL，并在升级旧信封 schema 时保留计数和队首", (t) => {
   const directories = createFixtureDirectories();
   const dataDir = join(directories.pluginDataDir, "nested");
   t.after(() => directories.remove());
@@ -20,7 +20,7 @@ test("Gateway 状态库建立五张表、使用 WAL 并在重新打开后保留�
     const expectedColumns = {
       project_aliases: "alias project_id created_at updated_at",
       mailbox_threads: "thread_id subject created_at updated_at",
-      envelopes: "message_id thread_id from_conversation_id to_conversation_id to_project_id title content content_hash hop_count status queue_order created_at updated_at dispatched_at",
+      envelopes: "message_id thread_id from_conversation_id to_conversation_id to_project_id title content content_hash hop_count status queue_order created_at updated_at dispatched_at dispatch_owner dispatched_through_hop replaced_by",
       dry_run_tokens: "token_hash target_ids_json target_set_hash expires_at consumed_at created_at",
       audit_logs: "id action actor_conversation_id target_ids_json detail_json created_at",
     };
@@ -37,6 +37,10 @@ test("Gateway 状态库建立五张表、使用 WAL 并在重新打开后保留�
         (message_id, thread_id, to_conversation_id, to_project_id, content, content_hash, status, created_at, updated_at)
         VALUES ('env_1', 'thr_1', 'c1', 'p1', 'queued', 'abc', 'queued', 'now', 'now'),
                ('env_2', 'thr_1', 'c1', 'p1', 'dispatched', 'def', 'dispatched', 'now', 'now');
+      DROP INDEX envelopes_claimed_target_idx;
+      ALTER TABLE envelopes DROP COLUMN dispatch_owner;
+      ALTER TABLE envelopes DROP COLUMN dispatched_through_hop;
+      ALTER TABLE envelopes DROP COLUMN replaced_by;
     `);
   } finally {
     db.close();
@@ -45,6 +49,10 @@ test("Gateway 状态库建立五张表、使用 WAL 并在重新打开后保留�
   const reopened = new GatewayDatabase(dataDir);
   try {
     assert.equal(reopened.countProjectAliases(), 1);
+    assert.equal(reopened.countQueuedEnvelopes(), 1);
+    const claimed = reopened.claimNextQueuedEnvelope("c1", "test-owner", "2026-12-03T10:00:00.000Z");
+    assert.equal(claimed?.messageId, "env_1");
+    assert.equal(claimed?.status, "dispatching");
     assert.equal(reopened.countQueuedEnvelopes(), 1);
   } finally {
     reopened.close();
