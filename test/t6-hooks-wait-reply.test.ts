@@ -1,0 +1,452 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { startGateway, type GatewayOptions } from "#app/gateway/server";
+import { GatewayClient } from "#app/mcp/gateway-client";
+import { readAgentCopySpec } from "./fixtures/agent-copy-spec.js";
+import { assertNoCsrf, createFakeAntigravityHost, FAKE_CSRF_TOKEN } from "./fixtures/fake-antigravity-host.js";
+
+const [A, B, C, PROJECT_A, PROJECT_B] = [..."abcde"].map((first) => first + "1000000-1234-4567-89ab-cdef01234567");
+const READ_TOKEN = "t6-read-only";
+const WRITE_TOKEN = "t6-write-only";
+const NOW = Date.parse("2026-12-03T01:02:03.456Z");
+const IDLE = "RUN_STATE_IDLE";
+const RUNNING = "RUN_STATE_RUNNING";
+const HOOK_CLI = fileURLToPath(new URL("../hooks/cli.js", import.meta.url));
+const spec = readAgentCopySpec();
+
+type Payload = Record<string, unknown>;
+
+async function runHook(env: NodeJS.ProcessEnv, input: string, ...args: string[]) {
+  const child = spawn(process.execPath, [HOOK_CLI, ...args], {
+    env: {
+      ...process.env, ...env, NODE_USE_ENV_PROXY: "1",
+      HTTP_PROXY: "http://127.0.0.1:1", http_proxy: "http://127.0.0.1:1", NO_PROXY: "", no_proxy: "",
+    },
+    stdio: "pipe", windowsHide: true, timeout: 5_000,
+  });
+  const stdout: Buffer[] = [];
+  const stderr: Buffer[] = [];
+  child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
+  child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
+  const closed = once(child, "close");
+  child.stdin.end(input);
+  assert.deepEqual(await closed, [0, null], Buffer.concat(stderr).toString("utf8"));
+  assert.equal(Buffer.concat(stdout).toString("utf8"), "{}");
+  assert.equal(Buffer.concat(stderr).toString("utf8"), "");
+}
+
+const user = (content: string) => ({ type: "USER_INPUT", source: "USER_EXPLICIT", content });
+const system = (content: string) => ({ type: "SYSTEM_MESSAGE", source: "SYSTEM", content });
+const planner = (content: string, tool_calls: Payload[] = [], model = "test-model") => ({
+  type: "PLANNER_RESPONSE", source: "MODEL", content, tool_calls, model,
+});
+
+async function setup(t: TestContext, overrides: Partial<GatewayOptions> = {}) {
+  const fixture = await createFakeAntigravityHost();
+  const client = new Client({ name: "t6-hooks-contract", version: "1.0.0" });
+  const logs: string[] = [];
+  const stderr: Buffer[] = [];
+  const transport = new StdioClientTransport({
+    command: process.execPath, args: [fileURLToPath(new URL("../mcp/cli.js", import.meta.url))],
+    env: fixture.env, stderr: "pipe",
+  });
+  transport.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk));
+  let gateway: Awaited<ReturnType<typeof startGateway>> | undefined;
+  t.after(async () => {
+    try {
+      await client.close();
+    } finally {
+      try {
+        await gateway?.close();
+      } finally {
+        await fixture.close();
+      }
+    }
+    assertNoCsrf(logs.join("\n") + Buffer.concat(stderr).toString("utf8"));
+  });
+  fixture.conversations = [
+    { id: A, metadata: { projectId: PROJECT_A }, state: { runState: IDLE } },
+    { id: B, metadata: { projectId: PROJECT_B }, state: { runState: IDLE } },
+    { id: C, state: { runState: IDLE } },
+  ];
+  fixture.workspaces.set(PROJECT_B, { workspaceUris: ["file:///workspace/before-hook"] });
+  for (const { id } of fixture.conversations) fixture.writeTranscript(id);
+  fixture.wakeOnDelivery = true;
+  const running = gateway = await startGateway({
+    pluginDataDir: fixture.pluginDataDir, host: fixture.host, csrfToken: FAKE_CSRF_TOKEN,
+    mailboxOptions: { now: () => NOW },
+    queuePollIntervalMs: 60_000,
+    scopedTokens: [{ token: READ_TOKEN, scopes: ["read"] }, { token: WRITE_TOKEN, scopes: ["write"] }],
+    logger: (line) => logs.push(line), ...overrides,
+  });
+  await client.connect(transport);
+
+  async function call(name: string, args: Payload = {}, errorCode?: string) {
+    const result = await client.callTool({ name, arguments: args }, undefined, { timeout: 7_000 });
+    assertNoCsrf(JSON.stringify(result));
+    const payload = result.structuredContent as Payload;
+    assert.equal(result.isError ?? false, errorCode !== undefined, JSON.stringify(result.content));
+    assert.equal(payload.code, errorCode);
+    assert.deepEqual(result.content, [{ type: "text", text: JSON.stringify(payload) }]);
+    return payload;
+  }
+  function beginWait(threadId: unknown, timeoutSec = 5) {
+    const waiting = call("wait_reply", { threadId, timeoutSec });
+    // 若中途断言失败，清理阶段关闭 Stdio 时不会留下未处理的 Promise。
+    void waiting.catch(() => {});
+    return waiting;
+  }
+  const activeWaiters = async () => (await call("gateway_status")).activeWaiters;
+  async function waitForCount(count: number) {
+    const deadline = performance.now() + 2_000;
+    let active: unknown;
+    do {
+      active = await activeWaiters();
+      if (active === count) return;
+      await delay(20);
+    } while (performance.now() < deadline);
+    assert.equal(active, count);
+  }
+  function setState(id: string, runState: typeof IDLE | typeof RUNNING) {
+    fixture.conversations.find((item) => item.id === id)!.state = { runState };
+  }
+  function transcript(...rows: Payload[]) {
+    return fixture.writeTranscript(B, rows.map((row, step_index) => JSON.stringify({ step_index, ...row })).join("\n") + "\n");
+  }
+  const send = (content: string, fields: Payload = {}) => call("send_message", { fromConversationId: A, to: B, content, ...fields });
+  const hook = (event: Payload) => runHook(fixture.env, JSON.stringify({ conversationId: B, ...event }));
+  const stop = (event: Payload = {}) => hook({ hookEventName: "Stop", fullyIdle: true, ...event });
+  const deliveredToB = () => fixture.deliveries.filter(({ recipientId }) => recipientId === B);
+  function post(path: string, body: Payload, token = running.handshake.token, signal?: AbortSignal) {
+    return fetch(`http://127.0.0.1:${running.handshake.port}${path}`, {
+      method: "POST", signal,
+      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+  }
+  return { fixture, gateway: running, client, call, beginWait, activeWaiters, waitForCount, setState, transcript, send, hook, stop, deliveredToB, post };
+}
+
+test("真实 Hook CLI 即时刷新工作区；只有 fullyIdle 的 Stop 驱动出队", async (t) => {
+  const s = await setup(t);
+  const workspaces = async () => ((await s.call("list_projects")).projects as Payload[])
+    .find(({ projectId }) => projectId === PROJECT_B)?.workspacePaths;
+  assert.deepEqual(await workspaces(), ["/workspace/before-hook"]);
+  await s.hook({ hookEventName: "SessionStart", workspacePaths: ["/workspace/from-session-start/"] });
+  assert.deepEqual(await workspaces(), ["/workspace/from-session-start"]);
+  await runHook(s.fixture.env, JSON.stringify({ conversationId: B, workspacePaths: ["/workspace/from-fallback"] }),
+    "--event", "SessionStart");
+  assert.deepEqual(await workspaces(), ["/workspace/from-fallback"]);
+
+  s.setState(B, RUNNING);
+  assert.equal((await s.send("queue until Stop")).deliveryStatus, "queued");
+  s.setState(B, IDLE);
+  await s.stop({ fullyIdle: false, continuationActive: true });
+  assert.equal(s.deliveredToB().length, 0);
+  await s.hook({
+    hookEventName: "Stop", terminationReason: "completed", executionNum: 2, workspacePaths: ["/workspace/from-stop"],
+  });
+  assert.equal(s.deliveredToB().length, 1);
+  assert.deepEqual(await workspaces(), ["/workspace/from-stop"]);
+});
+
+test("Hook CLI 对空或非法 stdin、缺失或损坏握手、不可达、非 2xx 和超时全部静默降级", async (t) => {
+  const { fixture, gateway } = await setup(t);
+  const event = JSON.stringify({ hookEventName: "Stop", conversationId: B });
+  await Promise.all([runHook(fixture.env, ""), runHook(fixture.env, "{bad json"), runHook(fixture.env, "null")]);
+  await gateway.close();
+  await runHook(fixture.env, event);
+  const path = join(fixture.pluginDataDir, "gateway.json");
+  writeFileSync(path, "broken JSON");
+  await runHook(fixture.env, event);
+  writeFileSync(path, JSON.stringify(gateway.handshake));
+  await runHook(fixture.env, event);
+
+  let received = 0;
+  const server = createServer((_request, response) => {
+    if (++received === 1) response.writeHead(503).end(FAKE_CSRF_TOKEN);
+    // 第二次请求保持打开，让 CLI 的短超时收尾。
+  });
+  server.listen(0, "127.0.0.1");
+  t.after(() => new Promise<void>((resolve) => {
+    server.close(() => resolve());
+    server.closeAllConnections();
+  }));
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  writeFileSync(path, JSON.stringify({ ...gateway.handshake, port: address.port }));
+  await runHook(fixture.env, event);
+  await runHook(fixture.env, event);
+  assert.equal(received, 2);
+});
+
+test("显式回执只接收目标向请求方发回的同线程信封，按 hop 区分同毫秒消息", async (t) => {
+  const s = await setup(t);
+  const { threadId } = await s.send("request");
+  const waiting = s.beginWait(threadId);
+  await s.waitForCount(1);
+  await s.send("same direction is not a reply", { threadId });
+  await s.send("third-party sender", { threadId, fromConversationId: C, to: A });
+  assert.equal(await s.activeWaiters(), 1);
+  const reply = await s.send("reply " + FAKE_CSRF_TOKEN, { threadId, fromConversationId: B, to: A, title: "result" });
+  assert.deepEqual(await waiting, {
+    status: "replied", replyKind: "explicit", threadId, messageId: reply.messageId,
+    fromConversationId: B, toConversationId: A, title: "result", content: "reply [REDACTED]",
+    createdAt: new Date(NOW).toISOString(),
+  });
+  assert.equal(await s.activeWaiters(), 0);
+});
+
+test("调用前到达的显式回信直接命中；随后同方向的新请求不被上一轮回信抢答", async (t) => {
+  const s = await setup(t);
+  const { threadId } = await s.send("first request");
+  const priorReply = await s.send("first reply", { threadId, fromConversationId: B, to: A });
+  // 同一请求有多封显式回复时，初始查库与事件监听都取第一封。
+  await s.send("extra reply", { threadId, fromConversationId: B, to: A });
+  const ready = await s.call("wait_reply", { threadId });
+  assert.equal(ready.replyKind, "explicit");
+  assert.equal(ready.messageId, priorReply.messageId);
+  assert.equal(await s.activeWaiters(), 0);
+
+  await s.send("next request", { threadId });
+  const waiting = s.beginWait(threadId);
+  await s.waitForCount(1);
+  const latestReply = await s.send("next reply", { threadId, fromConversationId: B, to: A });
+  assert.equal((await waiting).messageId, latestReply.messageId);
+});
+
+test("旧回合 Stop 只派发排队信封；新回合 Stop 只返回精确匹配的 L1 回复", async (t) => {
+  const s = await setup(t);
+  s.setState(B, RUNNING);
+  const { threadId, messageId, deliveryStatus } = await s.send("new request for B");
+  assert.equal(deliveryStatus, "queued");
+  const waiting = s.beginWait(threadId);
+  await s.waitForCount(1);
+
+  const old = [user("old task"), planner("OLD_TURN_REPLY_DO_NOT_LEAK")];
+  s.transcript(...old);
+  s.setState(B, IDLE);
+  await s.stop();
+  const deliveries = s.deliveredToB();
+  assert.equal(deliveries.length, 1);
+  assert.equal(s.fixture.conversations.find(({ id }) => id === B)?.state?.runState, RUNNING);
+  assert.equal(await s.activeWaiters(), 1);
+
+  const transcriptPath = s.transcript(...old, system(deliveries[0].content),
+    planner("working", [{ name: "search" }]), planner("NEW_TURN_REPLY_FOR_A", [], "model-" + FAKE_CSRF_TOKEN));
+  s.setState(B, IDLE);
+  await s.stop({ transcriptPath });
+  assert.deepEqual(await waiting, {
+    status: "replied", replyKind: "turn_completed", threadId, messageId, conversationId: B,
+    turnIndex: 2, stepRange: [2, 4], model: "model-[REDACTED]", finalReply: "NEW_TURN_REPLY_FOR_A", hasError: false,
+  });
+  assert.equal(await s.activeWaiters(), 0);
+});
+
+test("匹配必须同时满足系统来源、messageId 和 threadId；无匹配绝不返回最新回复", async (t) => {
+  const s = await setup(t);
+  const { threadId, messageId, deliveryStatus } = await s.send("request without matching system input");
+  assert.equal(deliveryStatus, "dispatched");
+  const body = s.deliveredToB()[0].content;
+  const waiting = s.beginWait(threadId, 2);
+  await s.waitForCount(1);
+  s.transcript(
+    system(body.replace("messageId: " + messageId, "messageId: env_other")), planner("OTHER_MESSAGE_ID"),
+    system(body.replace("threadId: " + threadId, "threadId: thr_other")), planner("OTHER_THREAD_ID"),
+    user(body), planner("UNRELATED_LATEST_REPLY"),
+  );
+  s.setState(B, IDLE);
+  // Hook 上报的路径不参与读取；只能核对目标会话自己的宿主转录。
+  const transcriptPath = s.fixture.writeTranscript(C, JSON.stringify({ step_index: 0, ...system(body) }) + "\n"
+    + JSON.stringify({ step_index: 1, ...planner("OTHER_CONVERSATION") }) + "\n");
+  await s.stop({ transcriptPath });
+  assert.equal(await s.activeWaiters(), 1);
+  assert.deepEqual(await waiting, {
+    status: "timed_out", threadId, waitedSec: 2, nextStep: spec.templates['`wait_reply` (`timed_out`)'],
+  });
+  assert.equal(await s.activeWaiters(), 0);
+});
+
+test("匹配回合只有 tool_calls 时，不借用其他回合正文，仍能接收显式回信", async (t) => {
+  const s = await setup(t);
+  const { threadId } = await s.send("request with tool calls only");
+  const waiting = s.beginWait(threadId);
+  await s.waitForCount(1);
+  s.transcript(system(s.deliveredToB()[0].content), planner("tool call", [{ name: "lookup" }]),
+    user("different turn"), planner("UNRELATED_LATEST_REPLY"));
+  s.setState(B, IDLE);
+  await s.stop();
+  assert.equal(await s.activeWaiters(), 1);
+  await s.send("explicit wins", { threadId, fromConversationId: B, to: A });
+  const result = await waiting;
+  assert.equal(result.replyKind, "explicit");
+  assert.equal(result.content, "explicit wins");
+});
+
+test("挂起的等待跟随 replace_pending 替换信封，旧信封不会解除等待", async (t) => {
+  const s = await setup(t);
+  s.setState(B, RUNNING);
+  const { threadId } = await s.send("superseded");
+  const waiting = s.beginWait(threadId);
+  await s.waitForCount(1);
+  const replacement = await s.send("replacement", { threadId, ifBusy: "replace_pending" });
+  assert.equal(replacement.deliveryStatus, "replaced");
+  s.setState(B, IDLE);
+  await s.stop();
+  assert.equal(await s.activeWaiters(), 1);
+  assert.equal(s.deliveredToB().length, 1);
+  s.transcript(system(s.deliveredToB()[0].content), planner("reply to replacement"));
+  s.setState(B, IDLE);
+  await s.stop();
+  const result = await waiting;
+  assert.equal(result.replyKind, "turn_completed");
+  assert.equal(result.messageId, replacement.messageId);
+  assert.equal(result.finalReply, "reply to replacement");
+});
+
+test("先到的匹配回合无需再等空闲 Hook 或保底轮询", async (t) => {
+  const s = await setup(t);
+  const { threadId } = await s.send("finished before calling wait_reply");
+  s.transcript(system(s.deliveredToB()[0].content), planner("already done"),
+    user("later unrelated task"), planner("later reply is not the receipt"));
+  s.setState(B, IDLE);
+  const immediate = await s.call("wait_reply", { threadId, timeoutSec: 1 });
+  assert.equal(immediate.replyKind, "turn_completed");
+  assert.equal(immediate.finalReply, "already done");
+});
+
+test("保底轮询只在目标空闲后返回精确匹配的最终回复", async (t) => {
+  const s = await setup(t, { queuePollIntervalMs: 100 });
+  const { threadId } = await s.send("finishes without sending Stop");
+  const waiting = s.beginWait(threadId);
+  await s.waitForCount(1);
+  s.transcript(system(s.deliveredToB()[0].content), planner("polling found this"));
+  assert.equal(await s.activeWaiters(), 1);
+  s.setState(B, IDLE);
+  const result = await waiting;
+  assert.equal(result.replyKind, "turn_completed");
+  assert.equal(result.finalReply, "polling found this");
+});
+
+test("即使 Stop 已带着精确转录到达，也必须等实际派发确认", async (t) => {
+  const s = await setup(t);
+  const entered = Promise.withResolvers<string>();
+  const acknowledge = Promise.withResolvers<void>();
+  s.fixture.wakeOnDelivery = false;
+  s.fixture.beforeDelivery = async ({ content }) => {
+    entered.resolve(content);
+    await acknowledge.promise;
+  };
+  s.setState(B, RUNNING);
+  const { threadId } = await s.send("a target can finish before agentapi acknowledges");
+  const waiting = s.beginWait(threadId);
+  await s.waitForCount(1);
+  s.setState(B, IDLE);
+  const dispatch = s.gateway.mailbox.drainTarget(B);
+  void dispatch.then(() => entered.reject(new Error("expected a host dispatch")), entered.reject);
+  try {
+    s.transcript(system(await entered.promise), planner("completed before acknowledgement"));
+    await s.stop();
+    assert.equal(await s.activeWaiters(), 1);
+  } finally {
+    acknowledge.resolve();
+    await dispatch;
+  }
+  const result = await waiting;
+  assert.equal(result.replyKind, "turn_completed");
+  assert.equal(result.finalReply, "completed before acknowledgement");
+});
+
+test("wait_reply 的超时、参数、缺失线程与模型可见文案遵循锁定契约", async (t) => {
+  const s = await setup(t);
+  const { tools } = await s.client.listTools();
+  const tool = tools.find(({ name }) => name === "wait_reply");
+  assert.equal(tool?.description, spec.descriptions.wait_reply);
+  assert.deepEqual(tool?.inputSchema.properties, {
+    threadId: { type: "string", pattern: "^[A-Za-z0-9_-]{1,128}$" },
+    timeoutSec: { type: "integer", minimum: 1, maximum: 120 },
+  });
+  const help = await s.client.callTool({ name: "help", arguments: { tool: "wait_reply" } });
+  assert.deepEqual(help.content, [{ type: "text", text: spec.manuals.wait_reply }]);
+  const { threadId } = await s.send("no reply during this wait");
+  for (const timeoutSec of [0, -1, 1.1, 121, "1", null]) {
+    assert.deepEqual(await s.call("wait_reply", { threadId, timeoutSec }, "INVALID_ARGUMENT"), {
+      error: "参数无效", code: "INVALID_ARGUMENT",
+      nextStep: spec.templates["参数校验错误兜底"].replace("{{toolName}}", "wait_reply"),
+    });
+  }
+  await s.call("wait_reply", { threadId: "thr_missing" }, "NOT_FOUND");
+  const result = await s.call("wait_reply", { threadId, timeoutSec: 1 });
+  assert.deepEqual(result, {
+    status: "timed_out", threadId, waitedSec: 1, nextStep: spec.templates['`wait_reply` (`timed_out`)'],
+  });
+  assert.equal(await s.activeWaiters(), 0);
+});
+
+test("GatewayClient 给默认和最长等待分别保留 40 秒和 130 秒的 HTTP 时限", async (t) => {
+  const s = await setup(t);
+  const { threadId } = await s.send("request with a recorded response");
+  assert.ok(typeof threadId === "string");
+  const reply = await s.send("already answered", { threadId, fromConversationId: B, to: A });
+  const original = AbortSignal.timeout;
+  const timeouts: number[] = [];
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    timeouts.push(ms);
+    return original(ms);
+  });
+  const client = new GatewayClient(s.fixture.pluginDataDir);
+  assert.equal((await client.waitReply({ threadId })).status, "replied");
+  const longest = await client.waitReply({ threadId, timeoutSec: 120 });
+  assert.equal(longest.status, "replied");
+  assert.equal(longest.status === "replied" && longest.messageId, reply.messageId);
+  assert.deepEqual(timeouts, [40_000, 130_000]);
+});
+
+test("Hook 和 wait_reply 路由校验写/读权限，HTTP 与 Stdio 客户端取消只清理对应等待器", async (t) => {
+  const s = await setup(t);
+  const hook = { hookEventName: "SessionStart", conversationId: B };
+  const { threadId } = await s.send("stays running while callers cancel");
+  const wait = { threadId, timeoutSec: 120 };
+  assert.equal((await s.post("/v1/hooks/lifecycle", hook, READ_TOKEN)).status, 403);
+  assert.equal((await s.post("/v1/wait-reply", wait, WRITE_TOKEN)).status, 403);
+  assert.equal((await s.post("/v1/hooks/lifecycle", { ...hook, fullyIdle: "false" }, WRITE_TOKEN)).status, 400);
+  assert.equal((await s.post("/v1/hooks/lifecycle", { ...hook, conversationId: "../outside" }, WRITE_TOKEN)).status, 400);
+  assert.deepEqual(await (await s.post("/v1/hooks/lifecycle", hook, WRITE_TOKEN)).json(), { ok: true });
+  assert.equal((await s.post("/v1/wait-reply", { ...wait, timeoutSec: 121 }, READ_TOKEN)).status, 400);
+
+  const http = new AbortController();
+  const mcp = new AbortController();
+  const httpRejected = assert.rejects(s.post("/v1/wait-reply", wait, READ_TOKEN, http.signal), { name: "AbortError" });
+  const mcpRejected = assert.rejects(s.client.callTool({ name: "wait_reply", arguments: wait }, undefined,
+    { signal: mcp.signal, timeout: 7_000 }));
+  void httpRejected.catch(() => {});
+  void mcpRejected.catch(() => {});
+  await s.waitForCount(2);
+  http.abort();
+  await httpRejected;
+  await s.waitForCount(1);
+  mcp.abort();
+  await mcpRejected;
+  await s.waitForCount(0);
+});
+
+test("网关停机主动中断 120 秒等待，不必等强制断开期限", { timeout: 9_000 }, async (t) => {
+  const s = await setup(t, { shutdownTimeoutMs: 7_000 });
+  const { threadId } = await s.send("no reply before shutdown");
+  const pending = s.call("wait_reply", { threadId, timeoutSec: 120 }, "GATEWAY_UNAVAILABLE");
+  void pending.catch(() => {});
+  await s.waitForCount(1);
+  const started = performance.now();
+  await s.gateway.close();
+  assert.ok(performance.now() - started < 4_000);
+  await pending;
+});

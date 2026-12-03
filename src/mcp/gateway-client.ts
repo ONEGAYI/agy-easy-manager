@@ -13,6 +13,7 @@ import {
   type ManageQueueAction, type SendMessageInput,
 } from "../domain/mailbox-contract.js";
 import { messageViewResults, type MessageView, type MessageViewInput } from "../domain/message-view.js";
+import { DEFAULT_WAIT_REPLY_SEC, waitReplyResult, type WaitReplyInput } from "../domain/wait-reply-contract.js";
 import { readHandshake, type GatewayHandshake } from "../gateway/handshake.js";
 import { gatewayStatusSchema, type GatewayStatus } from "../gateway/status.js";
 import { LoopbackTransportError, requestLoopbackJson, type LoopbackMethod } from "../security/loopback-http.js";
@@ -40,6 +41,7 @@ const aliasRemoveResult = z.object({ removed: z.boolean() });
 
 type JsonRequest<T> = {
   schema: z.ZodType<T>; method?: LoopbackMethod; body?: object; label?: string; replayOnTransportError?: boolean;
+  timeoutMs?: number; signal?: AbortSignal;
 };
 
 function sameConnection(a: GatewayHandshake, b: GatewayHandshake): boolean {
@@ -55,7 +57,7 @@ function withQuery(path: string, filters: Record<string, unknown>): string {
 }
 
 async function send<T>(connection: GatewayHandshake, target: string, options: JsonRequest<T>, redact: ReturnType<typeof createRedactor>): Promise<T> {
-  const { schema, method = "GET", body, label = "Gateway" } = options;
+  const { schema, method = "GET", body, label = "Gateway", timeoutMs = 30_000, signal } = options;
   let response: Awaited<ReturnType<typeof requestLoopbackJson>>;
   try {
     response = await requestLoopbackJson(new URL(`http://${connection.host}:${connection.port}`), {
@@ -68,7 +70,7 @@ async function send<T>(connection: GatewayHandshake, target: string, options: Js
       },
       body: body === undefined ? undefined : JSON.stringify(body),
       jsonErrorStatuses: gatewayBusinessStatuses,
-      timeoutMs: 30_000,
+      timeoutMs, signal,
     });
   } catch (error) {
     if (error instanceof LoopbackTransportError) throw new RetryHandshake("Gateway connection failed", true);
@@ -105,9 +107,10 @@ export class GatewayClient {
     this.#handshakePollMs = handshakePollMs;
   }
 
-  async #waitForHandshake(previous?: GatewayHandshake): Promise<GatewayHandshake | undefined> {
+  async #waitForHandshake(previous?: GatewayHandshake, signal?: AbortSignal): Promise<GatewayHandshake | undefined> {
     const deadline = performance.now() + this.#handshakeWaitMs;
     while (true) {
+      signal?.throwIfAborted();
       try {
         const latest = readHandshake(this.pluginDataDir);
         if (!previous || !sameConnection(previous, latest)) return latest;
@@ -116,25 +119,29 @@ export class GatewayClient {
       }
       const remaining = deadline - performance.now();
       if (remaining <= 0) return undefined;
-      await delay(Math.min(remaining, this.#handshakePollMs));
+      await delay(Math.min(remaining, this.#handshakePollMs), undefined, { signal });
     }
   }
 
   async requestJson<T>(target: string, options: JsonRequest<T>): Promise<T> {
+    const { signal } = options;
     try {
+      signal?.throwIfAborted();
       // 非幂等写操作前读最新握手；连接中断后不能假定操作尚未落库，同时失效本地缓存。
-      const used = (options.replayOnTransportError === false ? undefined : this.#connection) ?? await this.#waitForHandshake();
+      const used = (options.replayOnTransportError === false ? undefined : this.#connection)
+        ?? await this.#waitForHandshake(undefined, signal);
       if (!used) throw new Error("Gateway handshake unavailable or invalid");
       this.#connection = used;
       try {
         return await send(used, target, options, this.#redact);
       } catch (error) {
+        signal?.throwIfAborted();
         if (!(error instanceof RetryHandshake)) throw error;
         if (error.outcomeUnknown && options.replayOnTransportError === false) {
           if (this.#connection === used) this.#connection = undefined;
           throw error;
         }
-        const latest = await this.#waitForHandshake(used);
+        const latest = await this.#waitForHandshake(used, signal);
         if (!latest) throw error;
         this.#connection = latest;
         return await send(latest, target, options, this.#redact);
@@ -178,6 +185,13 @@ export class GatewayClient {
   sendMessage(input: SendMessageInput) {
     return this.requestJson("/v1/messages/send", {
       method: "POST", body: input, schema: sendMessageResult, replayOnTransportError: false,
+    });
+  }
+
+  waitReply(input: WaitReplyInput, signal?: AbortSignal) {
+    return this.requestJson("/v1/wait-reply", {
+      method: "POST", body: input, schema: waitReplyResult, signal,
+      timeoutMs: ((input.timeoutSec ?? DEFAULT_WAIT_REPLY_SEC) + 10) * 1_000,
     });
   }
 

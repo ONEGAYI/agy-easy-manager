@@ -19,7 +19,7 @@ export type HttpRoute = {
   run: (context: RouteContext) => object | Promise<object>;
 };
 
-const MAX_BODY_BYTES = 64 * 1024;
+export const MAX_BODY_BYTES = 64 * 1024;
 
 export function hasBody(request: IncomingMessage): boolean {
   const headers = request.headersDistinct;

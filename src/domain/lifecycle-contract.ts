@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { conversationSummary } from "./discovery-contract.js";
+import { conversationSummary, UUID } from "./discovery-contract.js";
 
 const identifier = z.string().trim().min(1);
 
@@ -26,6 +26,18 @@ export const deleteConversationInput = z.strictObject({
   confirmToken: z.string().min(1).optional(),
 });
 
+export const lifecycleHookEvent = z.object({
+  hookEventName: z.enum(["SessionStart", "Stop"]),
+  conversationId: z.string().regex(UUID).toLowerCase(),
+  workspacePaths: z.array(z.string()).optional(),
+  transcriptPath: z.string().optional(),
+  fullyIdle: z.boolean().optional(),
+  terminationReason: z.string().optional(),
+  executionNum: z.number().int().nonnegative().optional(),
+  error: z.unknown().optional(),
+  continuationActive: z.boolean().optional(),
+});
+
 export const DELETE_DRY_RUN_TTL_SECONDS = 120;
 const dryRunTarget = conversationSummary.pick({
   id: true, title: true, summary: true, projectId: true, workspacePaths: true, runState: true, updateTime: true,
@@ -50,3 +62,4 @@ export type UpdateConversationInput = z.infer<typeof updateConversationInput>;
 export type DeleteConversationInput = z.infer<typeof deleteConversationInput>;
 export type DeleteConversationResult = z.infer<typeof deleteConversationResult>;
 export type DryRunTarget = z.infer<typeof dryRunTarget>;
+export type LifecycleHookEvent = z.infer<typeof lifecycleHookEvent>;

@@ -12,7 +12,6 @@ import { mailboxId, type Envelope, type ManageQueueAction, type SendMessageInput
 const ENVELOPE_MARKER = "[agy-easy-manager envelope]";
 const IDLE = "RUN_STATE_IDLE";
 const RUNNING = "RUN_STATE_RUNNING";
-const DEFAULT_POLL_INTERVAL_MS = 2_000;
 
 type Target = Pick<ConversationSummary, "id" | "projectId" | "runState">;
 type DispatchLock = { messageId?: string; dispatch?: Promise<void> };
@@ -103,7 +102,6 @@ type MailboxOptions = MailboxSafetyOptions & {
 export class MailboxService {
   readonly #locks = new Map<string, DispatchLock>();
   readonly #listeners = new Set<EnvelopeListener>();
-  #pollTimer?: NodeJS.Timeout;
 
   constructor(
     private readonly host: AntigravityHost,
@@ -181,27 +179,6 @@ export class MailboxService {
     } finally {
       this.#locks.delete(id);
     }
-  }
-
-  startPolling(intervalMs = DEFAULT_POLL_INTERVAL_MS): void {
-    const report = (error: unknown) => {
-      if (this.options.signal.aborted || (error instanceof DomainError
-        && (error.code === "DISPATCH_FAILED" || error.code === "NOT_FOUND"))) return;
-      this.options.onError(error);
-    };
-    this.#pollTimer ??= setInterval(() => {
-      void this.#poll(report).catch(report);
-    }, intervalMs).unref();
-  }
-
-  async #poll(onError: (error: unknown) => void): Promise<void> {
-    if (this.options.signal.aborted) return;
-    await Promise.all(this.database.listTargetsWithQueuedEnvelopes().map((id) => this.drainTarget(id).catch(onError)));
-  }
-
-  stopPolling(): void {
-    clearInterval(this.#pollTimer);
-    this.#pollTimer = undefined;
   }
 
   async manageQueue(action: ManageQueueAction) {

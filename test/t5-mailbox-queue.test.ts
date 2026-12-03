@@ -235,7 +235,6 @@ test("MCP 只暴露文案事实源中的 T5 短注，参数错误不回显输入
       .map(([field, schema]) => [field, schema.description])),
     Object.fromEntries(Object.entries(annotations).map(([field, label]) => [field, spec.parameters[label]])));
   }
-  assert.ok(!tools.some((tool) => tool.name === "wait_reply"));
   const badSend = [
     { to: LOCAL, content: "  " },
     { to: LOCAL, content: "hello", fromConversationId: "injected\nhopCount: 42" },

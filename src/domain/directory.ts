@@ -133,6 +133,14 @@ export class Directory {
     return summary;
   }
 
+  async getConversationRouting(id: string, signal = this.options.signal): Promise<
+    Pick<ConversationSummary, "projectId" | "runState"> | undefined
+  > {
+    // 生命周期信号只需要 LS 标识和运行状态，不触发工作区的 agentapi 探测。
+    const item = await this.#getById(id.toLowerCase(), signal);
+    return item && { projectId: projectOf(item), runState: item.state?.runState ?? null };
+  }
+
   async summarizeConversation(conversation: HostConversation): Promise<ConversationSummary> {
     const [summary] = await this.#summarizeConversations([conversation], this.#aliases());
     return summary;
@@ -195,8 +203,7 @@ export class Directory {
     throw new Error("ListConversations reached the discovery page limit");
   }
 
-  async #getById(id: string): Promise<HostConversation | undefined> {
-    const { signal } = this.options;
+  async #getById(id: string, signal = this.options.signal): Promise<HostConversation | undefined> {
     signal?.throwIfAborted();
     const body = { conversationId: id };
     try {

@@ -4,6 +4,7 @@ import { Directory } from "../domain/directory.js";
 import { DomainError, type DomainErrorCode } from "../domain/errors.js";
 import { ConversationLifecycle } from "../domain/lifecycle.js";
 import { MailboxService, type MailboxSafetyOptions } from "../domain/mailbox.js";
+import { WaitReplyCoordinator } from "../domain/wait-reply.js";
 import type { AntigravityHost } from "../host/antigravity-host.js";
 import { isLoopbackAuthority } from "../security/loopback.js";
 import { createRedactor } from "../security/redaction.js";
@@ -12,6 +13,7 @@ import { VERSION } from "../version.js";
 import { issueGatewayToken, TokenRegistry, type ScopedToken } from "./auth.js";
 import { publishHandshake, removeOwnedHandshake, type GatewayHandshake } from "./handshake.js";
 import { discoveryRoutes } from "./routes/discovery.js";
+import { hooksRoutes } from "./routes/hooks.js";
 import { hasBody, RequestBodyTooLarge, type HttpRoute } from "./routes/http.js";
 import { lifecycleRoutes } from "./routes/lifecycle.js";
 import { mailboxRoutes } from "./routes/mailbox.js";
@@ -81,7 +83,6 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
   let published = false;
 
   const release = async () => {
-    mailbox?.stopPolling();
     try {
       if (server?.listening) await closeServer(server, probes, shutdownTimeoutMs);
       else probes.abort();
@@ -113,6 +114,10 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
       ...options.mailboxOptions, signal: probes.signal,
       onError: (error) => log("Antigravity mailbox failed", error),
     });
+    const waitReplies = new WaitReplyCoordinator(host, directory, database, mailbox, {
+      signal: probes.signal,
+      onError: (error) => log("Antigravity lifecycle check failed", error),
+    });
     const routes: HttpRoute[] = [
       { path: "/healthz", method: "GET", run: () => ({ status: "ok", version: VERSION, uptimeSec: uptimeSec() }) },
       { path: "/v1/status", method: "GET", scope: "read", async run({ signal }): Promise<GatewayStatus> {
@@ -124,13 +129,14 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
         return {
           version: VERSION, uptimeSec: uptimeSec(), ...projectStatus,
           queuedEnvelopeCount: database.countQueuedEnvelopes(),
-          activeWaiters: 0,
+          activeWaiters: waitReplies.activeWaiterCount,
         };
       } },
       ...discoveryRoutes(directory, database),
       messageReadRoute(directory, host.appDataDir, redact.text),
       ...lifecycleRoutes(new ConversationLifecycle(host, directory, database, { signal: probes.signal, now: options.now })),
       ...mailboxRoutes(mailbox),
+      ...hooksRoutes(waitReplies),
     ];
 
     function sendJson(response: ServerResponse, code: number, payload: object) {
@@ -228,7 +234,7 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
       publishHandshake(pluginDataDir, handshake);
       published = true;
     });
-    mailbox.startPolling(options.queuePollIntervalMs);
+    waitReplies.startPolling(options.queuePollIntervalMs);
     let closing: Promise<void> | undefined;
     return {
       handshake,

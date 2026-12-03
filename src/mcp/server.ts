@@ -12,6 +12,7 @@ import { createConversationInput, deleteConversationInput, updateConversationInp
 import { manageQueueAction, manageQueueInput, sendMessageInput } from "../domain/mailbox-contract.js";
 import { messageViewInput } from "../domain/message-view.js";
 import { createTextMatcher } from "../domain/search.js";
+import { waitReplyInput } from "../domain/wait-reply-contract.js";
 import { createRedactor } from "../security/redaction.js";
 import { PACKAGE_NAME, VERSION } from "../version.js";
 import type { GatewayClient } from "./gateway-client.js";
@@ -54,6 +55,7 @@ const inputs = {
     ifBusy: sendMessageInput.shape.ifBusy.describe(PARAM_DESCRIPTIONS.ifBusy),
     fromConversationId: sendMessageInput.shape.fromConversationId.describe(PARAM_DESCRIPTIONS.fromConversationId),
   }),
+  wait_reply: waitReplyInput,
   manage_queue: manageQueueInput.extend({
     mode: manageQueueInput.shape.mode.describe(PARAM_DESCRIPTIONS["manage_queue.mode"]),
     conversation: manageQueueInput.shape.conversation.describe(PARAM_DESCRIPTIONS.conversation),
@@ -121,7 +123,7 @@ export function createMcpServer(client: GatewayClient): Server {
   }
 
   // SDK 校验 MCP 信封；各工具自己校验参数，保留固定的错误结构和 nextStep。
-  server.setRequestHandler(callToolEnvelope, async ({ params }): Promise<CallToolResult> => {
+  server.setRequestHandler(callToolEnvelope, async ({ params }, { signal }): Promise<CallToolResult> => {
     const args = params.arguments ?? {};
     switch (params.name) {
       case "help": {
@@ -197,6 +199,11 @@ export function createMcpServer(client: GatewayClient): Server {
         const parsed = inputs.send_message.safeParse(args);
         if (!parsed.success) return invalidArgument("send_message");
         return fromGateway("send_message", () => client.sendMessage(parsed.data));
+      }
+      case "wait_reply": {
+        const parsed = inputs.wait_reply.safeParse(args);
+        if (!parsed.success) return invalidArgument("wait_reply");
+        return fromGateway("wait_reply", () => client.waitReply(parsed.data, signal));
       }
       case "manage_queue": {
         const parsed = manageQueueAction.safeParse(args);
