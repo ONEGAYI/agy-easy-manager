@@ -8,7 +8,7 @@
 
 插件基于 Antigravity 官方旁路网关、Stdio MCP 与生命周期钩子运行于本机回环（Node.js ≥24，零外部编译依赖），不修改全局 `config.json`、不劫持官方远控。
 
-[给 Agent 的新能力](#给你的-agent-装上这些新能力) · [实机界面实拍](#实机界面与开箱体验) · [真宿主探针实测](#真实宿主探针实测) · [工作原理与边界](#零侵入官方通道架构) · [3 步极速上手](#3-步极速上手) · [进阶与运维](#进阶与运维)
+[给 Agent 的新能力](#给你的-agent-装上这些新能力) · [实机界面实拍](#实机界面与开箱体验) · [真宿主探针实测](#真实宿主探针实测) · [工作原理与边界](#零侵入官方通道架构) · [一句话安装](#一句话安装与启用) · [进阶与运维](#进阶与运维)
 
 ---
 
@@ -98,9 +98,29 @@
 
 ---
 
-## 3 步极速上手
+## 一句话安装与启用
 
-### 运行前提速查
+### 推荐方式：直接让 Antigravity 帮你装
+
+不用自己手敲命令行——在 Antigravity 任意对话窗口里，直接把下面这段提示词复制发给它即可（需本机已装 **Node.js `>= 24.0.0`**，支持 Windows / macOS / Linux）：
+
+```text
+帮我安装 AGY Easy Manager 插件（仓库：https://github.com/ONEGAYI/agy-easy-manager.git）：
+1. 先检查本机 Node.js 版本是否 >= 24.0.0（不满足请停下来提醒我）。
+2. 将仓库克隆到合适目录，依次运行 npm ci 和 npm run install-plugin，把插件安装到本机 ~/.gemini/config/plugins/agy-easy-manager。
+3. 全程不要改动全局 config.json；完成后告诉我安装结果，并提醒我去启用插件和 Sidecar。
+```
+
+> 装完之后只需做两步开关：
+> 1. 在 Antigravity 打开 **Customizations → Installed**，启用 **AGY Easy Manager**。
+> 2. 打开该插件下的 Sidecar 服务开关：`sidecars.agy-easy-manager/gateway`。
+>
+> 开启后不用记任何命令，直接在插件详情页点击内置推荐指令，或在聊天窗口直接说出你的跨项目需求即可体验；后续升级也只需对 Antigravity 说一句「拉取 `agy-easy-manager` 最新代码并重装插件」。
+
+<details>
+<summary><strong>手动命令行安装与运行前提（可选：自行克隆并构建安装）</strong></summary>
+
+#### 运行前提
 
 | 项目 | 要求 | 说明 |
 | --- | --- | --- |
@@ -108,32 +128,21 @@
 | **Node.js** | `>= 24.0.0` | 直接使用内置 `node:sqlite`，免装编译工具链 |
 | **操作系统** | Windows / macOS / Linux | 握手与令牌自动受当前用户私有权限保护 |
 
-### 安装与启用
-
-**第 1 步：克隆仓库并安装锁定依赖**
+#### 手动步骤
 
 ```bash
+# 1. 克隆仓库并安装锁定依赖
 git clone https://github.com/ONEGAYI/agy-easy-manager.git
 cd agy-easy-manager
 npm ci
-```
 
-**第 2 步：离线构建并安装到本地插件目录**
-
-```bash
+# 2. 离线构建并安装到 ~/.gemini/config/plugins/agy-easy-manager
 npm run install-plugin
 ```
 
-> 默认安装至 `~/.gemini/config/plugins/agy-easy-manager`。安装器带跨进程锁、离线打包生产依赖与 `README.md` / `assets/logo.svg`，所有产物核验就位后最后原子发布 `sidecar.json`，不联网、不触碰 `config.json`。
+> 安装器带跨进程锁、离线打包生产依赖与 `README.md` / `assets/logo.svg`，所有产物核验就位后最后原子发布 `sidecar.json`，不联网、不触碰 `config.json`。安装完成后同样在 **Customizations → Installed** 启用 **AGY Easy Manager** 与 `sidecars.agy-easy-manager/gateway`。
 
-**第 3 步：启用插件并直接和 Agent 对话**
-
-1. 在 Antigravity 打开 **Customizations → Installed**，启用 **AGY Easy Manager**。
-2. 启用该插件下的 Sidecar 服务：`sidecars.agy-easy-manager/gateway`。
-3. 不用记任何命令——直接在插件详情页点击任意一条推荐指令，或在任意聊天窗口这样对 Agent 说：
-   - 「**查看 AGY Easy Manager 网关状态和全部活跃项目**」
-   - 「**按三层渐进模式总结其他项目最近一次排查会话的结论**」
-   - 「**给指定会话排队发送任务并等待本轮完成后返回结果**」
+</details>
 
 ---
 
