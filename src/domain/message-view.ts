@@ -3,7 +3,7 @@ import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { renderNextStep } from "../copy/agent-copy.js";
-import { redactUnparsedLine, serializeRedactedJson, type Redactor } from "../security/redaction.js";
+import { redactUnparsedLine, type Redactor } from "../security/redaction.js";
 import type { Directory } from "./directory.js";
 import { DomainError } from "./errors.js";
 import { createTextFilter, createTextMatcher } from "./search.js";
@@ -16,7 +16,6 @@ const FULL = "transcript_full.jsonl";
 const PREVIEW_CHARS = 160;
 const MAX_TRANSCRIPT_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_TRANSCRIPT_LINE_BYTES = 2 * 1024 * 1024;
-const INITIALIZED_PREFIX = { maxBytes: MAX_TRANSCRIPT_LINE_BYTES, maxLines: 128 };
 const REGEX_BATCH_CHARS = 512 * 1024;
 const REGEX_BATCH_TURNS = 512;
 
@@ -166,20 +165,21 @@ function logsDirectory(appDataDir: string, conversationId: string) {
 }
 
 async function* readLines(
-  dir: string, file: typeof COMPACT | typeof FULL, signal?: AbortSignal, prefix?: { maxBytes: number; maxLines: number },
+  dir: string, file: typeof COMPACT | typeof FULL, signal?: AbortSignal, mode: "view" | "probe" = "view",
 ) {
   const path = join(dir, file);
   const fileLimit = () => new DomainError("TRANSCRIPT_LIMIT_EXCEEDED", `转录文件 ${file} 超过 64 MiB 上限`);
   const lineLimit = () => new DomainError("TRANSCRIPT_LIMIT_EXCEEDED", `转录文件 ${file} 单行超过 2 MiB 上限`);
+  let fileWasPresent = false;
   try {
     signal?.throwIfAborted();
     const info = await stat(path);
+    fileWasPresent = true;
     signal?.throwIfAborted();
     if (!info.isFile()) throw new DomainError("INVALID_ARGUMENT", `转录路径不是普通文件：${file}`);
-    if (!prefix && info.size > MAX_TRANSCRIPT_FILE_BYTES) throw fileLimit();
-    const stream = createReadStream(path, { signal, ...(prefix && { end: prefix.maxBytes - 1 }) });
+    if (mode === "view" && info.size > MAX_TRANSCRIPT_FILE_BYTES) throw fileLimit();
+    const stream = createReadStream(path, { signal });
     let totalBytes = 0;
-    let lines = 0;
     let parts: Buffer[] = [];
     let lineBytes = 0;
     try {
@@ -187,31 +187,38 @@ async function* readLines(
         signal?.throwIfAborted();
         totalBytes += chunk.length;
         // 也限制打开以后仍在追加的文件。
-        if (!prefix && totalBytes > MAX_TRANSCRIPT_FILE_BYTES) throw fileLimit();
+        if (mode === "view" && totalBytes > MAX_TRANSCRIPT_FILE_BYTES) throw fileLimit();
         for (let start = 0; start < chunk.length;) {
           signal?.throwIfAborted();
           const newline = chunk.indexOf(0x0a, start);
           const end = newline === -1 ? chunk.length : newline;
-          lineBytes += end - start;
-          if (lineBytes > MAX_TRANSCRIPT_LINE_BYTES) throw lineLimit();
-          if (start < end) parts.push(chunk.subarray(start, end));
+          if (lineBytes <= MAX_TRANSCRIPT_LINE_BYTES) {
+            lineBytes += end - start;
+            if (lineBytes > MAX_TRANSCRIPT_LINE_BYTES) {
+              if (mode === "view") throw lineLimit();
+              parts = []; // 起轮探测丢弃超长行，直到下一条记录开始。
+            } else if (start < end) parts.push(chunk.subarray(start, end));
+          }
           if (newline === -1) break;
-          const line = parts.length === 1 ? parts[0] : Buffer.concat(parts, lineBytes);
-          yield line.toString("utf8", 0, line.at(-1) === 0x0d ? line.length - 1 : line.length);
-          if (prefix && ++lines >= prefix.maxLines) return;
+          if (lineBytes <= MAX_TRANSCRIPT_LINE_BYTES) {
+            const line = parts.length === 1 ? parts[0] : Buffer.concat(parts, lineBytes);
+            yield line.toString("utf8", 0, line.at(-1) === 0x0d ? line.length - 1 : line.length);
+          }
           parts = [];
           lineBytes = 0;
           start = end + 1;
         }
       }
       signal?.throwIfAborted();
-      if (lineBytes && (!prefix || totalBytes < prefix.maxBytes || info.size <= totalBytes)) {
+      if (lineBytes && lineBytes <= MAX_TRANSCRIPT_LINE_BYTES) {
         yield Buffer.concat(parts, lineBytes).toString("utf8");
       }
     } finally {
       stream.destroy();
     }
   } catch (error) {
+    // 起轮探测可以跳过原本不存在的投影，不能把中途轮替当作已读到 EOF。
+    if (mode === "probe" && fileWasPresent) throw error;
     if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
   }
 }
@@ -237,16 +244,26 @@ export function readTranscriptTurns(appDataDir: string, conversationId: string, 
   return collectTurns(iterateTranscriptTurns(appDataDir, conversationId, signal));
 }
 
+/** 命中首个有效起轮步骤即停止，不受 Message View 的整文件上限限制。 */
 export async function hasInitializedTurnPrefix(
   appDataDir: string, conversationId: string, { signal }: { signal?: AbortSignal } = {},
 ): Promise<boolean> {
   const dir = logsDirectory(appDataDir, conversationId);
-  for (const file of [COMPACT, FULL] as const) {
-    for await (const line of readLines(dir, file, signal, INITIALIZED_PREFIX)) {
-      const step = parseStep(parseJsonLine(line));
-      if (step && turnInputKind(step)) return true;
+  try {
+    for (const file of [COMPACT, FULL] as const) {
+      for await (const line of readLines(dir, file, signal, "probe")) {
+        const step = parseStep(parseJsonLine(line));
+        if (step && turnInputKind(step)) return true;
+      }
     }
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (!(error instanceof DomainError) && error instanceof Error && "code" in error) {
+      throw new DomainError("GATEWAY_UNAVAILABLE", "暂无法读取目标 Conversation 转录，请重试");
+    }
+    throw error;
   }
+  signal?.throwIfAborted();
   return false;
 }
 
@@ -312,6 +329,15 @@ type ViewSource = {
   workerOwner?: AbortSignal;
 };
 
+export function redactJsonLinePreservingLiterals(rawLine: string, redactText: Redactor["text"]): string {
+  if (parseJsonLine(rawLine) === undefined) return redactText(rawLine);
+  return rawLine.replace(/"(?:\\.|[^"\\])*"/g, (rawToken) => {
+    const decoded = JSON.parse(rawToken) as string;
+    const redacted = redactText(decoded);
+    return redacted === decoded ? rawToken : JSON.stringify(redacted);
+  });
+}
+
 async function readStep(
   dir: string, stepIndex: number, offset: number, limit: number, redactText: Redactor["text"], signal?: AbortSignal,
 ) {
@@ -336,8 +362,8 @@ async function readStep(
       if (!step) continue;
       hasSteps = true;
       if (step.stepIndex !== stepIndex) continue;
-      // 先遮蔽解码后的键和值，再序列化和分页，避免转义字符绕过凭证匹配。
-      return page(redactText(serializeRedactedJson(step.row, redactText)), sourceFile);
+      // 仅重写命中凭证的字符串 token，分页始终使用脱敏后的原文。
+      return page(redactJsonLinePreservingLiterals(line, redactText), sourceFile);
     }
   }
   if (malformed) return page(redactUnparsedLine(malformed.line, redactText), malformed.sourceFile);

@@ -17,7 +17,6 @@ type Waiter = {
 };
 type TargetCheck = { controller: AbortController; done: Promise<"busy" | void> };
 type Exchange = { anchor: ReplyEnvelope; reply?: Envelope };
-type TargetRouting = ReturnType<Directory["getConversationRouting"]>;
 
 function isEffective({ status }: Envelope): boolean {
   return status !== "cancelled" && status !== "replaced";
@@ -46,17 +45,10 @@ function wasDispatchedBefore(anchor: ReplyEnvelope, reply: Envelope): boolean {
 
 function matchExplicitReply(candidates: Exchange[], envelope: Envelope): Exchange | undefined {
   if (!candidates.length) return;
-  const body = [envelope.title ?? "", envelope.content].join("\n");
-  const selectors = new Set(Array.from(body.matchAll(/\binReplyTo[ \t]*:[ \t]*([A-Za-z0-9_-]+)/gi), ([, id]) => id));
-  if (selectors.size) {
-    // 明示指向优先于正文中引用的上下文；多重指向或指向非候选均不结算。
-    if (selectors.size === 1) return candidates.find(({ anchor }) => selectors.has(anchor.messageId));
-    return;
-  }
+  const firstLine = envelope.content.split(/\r?\n/).find((line) => line.trim() !== "") ?? "";
+  const messageId = /^inReplyTo:\s*([A-Za-z0-9_-]+)\s*$/.exec(firstLine)?.[1];
+  if (messageId) return candidates.find(({ anchor }) => anchor.messageId === messageId);
   if (candidates.length === 1) return candidates[0];
-  const referenced = new Set(body.match(/[A-Za-z0-9_-]+/g));
-  const matches = candidates.filter(({ anchor }) => referenced.has(anchor.messageId));
-  if (matches.length === 1) return matches[0];
 }
 
 function threadExchanges(envelopes: readonly ReplyEnvelope[]): Map<string, Exchange> {
@@ -91,9 +83,9 @@ export class WaitReplyCoordinator {
   constructor(
     private readonly host: Pick<AntigravityHost, "appDataDir">,
     private readonly directory: Pick<Directory, "getConversationRouting" | "setProjectWorkspaces">,
-    private readonly database: Pick<GatewayDatabase, "getThread" | "listThreadEnvelopesForReply" | "listTargetsWithQueuedEnvelopes">,
-    private readonly mailbox: Pick<MailboxService, "drainTarget" | "onEnvelopeEvent" | "markTargetNonIdle"
-      | "clearNonIdleBarrier" | "hasNonIdleBarrier" | "checkTargetAvailability">,
+    private readonly database: Pick<GatewayDatabase, "getThread" | "listThreadEnvelopesForReply" | "listTargetsWithQueuedEnvelopes"
+      | "setTargetBarrier" | "getTargetBarrier" | "clearTargetBarrierOnStop">,
+    private readonly mailbox: Pick<MailboxService, "drainTarget" | "onEnvelopeEvent" | "checkTargetAvailability">,
     private readonly options: { signal: AbortSignal; onError: (error: unknown) => void },
   ) {
     const unsubscribe = mailbox.onEnvelopeEvent(({ envelope, type }) => {
@@ -147,18 +139,21 @@ export class WaitReplyCoordinator {
   }
 
   async handleLifecycleHook(event: LifecycleHookEvent): Promise<void> {
-    const { conversationId, hookEventName, fullyIdle } = event;
+    const { conversationId, hookEventName, fullyIdle, executionNum } = event;
+    const observedAt = new Date().toISOString();
     if (hookEventName === "Stop" && fullyIdle === false) {
-      const anchor = this.mailbox.markTargetNonIdle(conversationId);
-      this.#checks.get(conversationId)?.controller.abort();
-      // 同一份 LS 响应用于锚定代次和关联工作区。
-      await this.#refreshWorkspaces(event, anchor);
+      if (this.database.setTargetBarrier(conversationId, { executionNum, blockedAt: observedAt })) {
+        this.#checks.get(conversationId)?.controller.abort();
+      }
+      await this.#refreshWorkspaces(event);
       return;
     }
-    if (hookEventName === "Stop" && fullyIdle === true) this.mailbox.clearNonIdleBarrier(conversationId);
+    if (hookEventName === "Stop" && fullyIdle === true) {
+      this.database.clearTargetBarrierOnStop(conversationId, { executionNum, observedAt });
+    }
     await Promise.all([
       this.#refreshWorkspaces(event),
-      hookEventName === "Stop" && !this.mailbox.hasNonIdleBarrier(conversationId) ? this.#checkAndDrain(conversationId) : undefined,
+      hookEventName === "Stop" && !this.database.getTargetBarrier(conversationId) ? this.#checkAndDrain(conversationId) : undefined,
     ]);
   }
 
@@ -169,11 +164,11 @@ export class WaitReplyCoordinator {
     }, intervalMs).unref();
   }
 
-  async #refreshWorkspaces({ conversationId, workspacePaths }: LifecycleHookEvent, anchor?: TargetRouting): Promise<void> {
-    if (!anchor && !workspacePaths?.length) return;
+  async #refreshWorkspaces({ conversationId, workspacePaths }: LifecycleHookEvent): Promise<void> {
+    if (!workspacePaths?.length) return;
     try {
-      const routing = await (anchor ?? this.directory.getConversationRouting(conversationId));
-      if (routing && workspacePaths?.length) this.directory.setProjectWorkspaces(routing.projectId, workspacePaths);
+      const routing = await this.directory.getConversationRouting(conversationId);
+      if (routing) this.directory.setProjectWorkspaces(routing.projectId, workspacePaths);
     } catch (error) {
       this.#report(error);
     }

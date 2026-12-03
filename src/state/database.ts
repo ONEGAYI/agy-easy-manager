@@ -24,6 +24,7 @@ export type ReplyEnvelope = Envelope & { dispatchedThroughHop: number | null; re
 type DryRunTokenLookup = { tokenHash: string; now: string };
 type AuditLogInput = { action: string; actorConversationId?: string; targetIds: readonly string[]; detail: Record<string, unknown> };
 type AuditLog = Omit<AuditLogInput, "actorConversationId"> & { id: number; actorConversationId: string | null; createdAt: string };
+type TargetBarrier = { executionNum: number | null; blockedAt: string; seenRunning: boolean };
 
 function consumedDryRunToken(): DomainError {
   return new DomainError("DRY_RUN_TOKEN_CONSUMED", "确认令牌已使用");
@@ -78,6 +79,12 @@ const SCHEMA = `
   CREATE INDEX IF NOT EXISTS envelopes_thread_hop_idx ON envelopes(thread_id, hop_count);
   CREATE INDEX IF NOT EXISTS envelopes_target_recent_idx ON envelopes(to_conversation_id, created_at)
     WHERE status NOT IN ('cancelled', 'replaced');
+  CREATE TABLE IF NOT EXISTS target_barriers (
+    conversation_id TEXT PRIMARY KEY NOT NULL,
+    execution_num INTEGER,
+    blocked_at TEXT NOT NULL,
+    seen_running INTEGER NOT NULL DEFAULT 0
+  );
   CREATE TABLE IF NOT EXISTS dry_run_tokens (
     token_hash TEXT PRIMARY KEY NOT NULL,
     target_ids_json TEXT NOT NULL,
@@ -286,6 +293,49 @@ export class GatewayDatabase {
     return row && envelopeRecord.parse(row);
   }
 
+  setTargetBarrier(conversationId: string, { executionNum, blockedAt }: { executionNum?: number; blockedAt: string }): boolean {
+    return this.#write(() => this.#db.prepare(`
+      INSERT INTO target_barriers (conversation_id, execution_num, blocked_at) VALUES (?, ?, ?)
+      ON CONFLICT (conversation_id) DO UPDATE
+        SET execution_num = excluded.execution_num, blocked_at = excluded.blocked_at, seen_running = 0
+      WHERE excluded.blocked_at >= target_barriers.blocked_at
+        AND (target_barriers.execution_num IS NULL OR excluded.execution_num >= target_barriers.execution_num)
+    `).run(conversationId, executionNum ?? null, blockedAt).changes > 0);
+  }
+
+  getTargetBarrier(conversationId: string): TargetBarrier | undefined {
+    const row = this.#db.prepare(`
+      SELECT execution_num, blocked_at, seen_running FROM target_barriers WHERE conversation_id = ?
+    `).get(conversationId);
+    return row && {
+      executionNum: row.execution_num === null ? null : Number(row.execution_num),
+      blockedAt: String(row.blocked_at), seenRunning: row.seen_running === 1,
+    };
+  }
+
+  markTargetBarrierRunning(conversationId: string, observed = this.getTargetBarrier(conversationId)): void {
+    if (!observed) return;
+    this.#write(() => this.#db.prepare(`
+      UPDATE target_barriers SET seen_running = 1
+      WHERE conversation_id = ? AND execution_num IS ? AND blocked_at = ?
+    `).run(conversationId, observed.executionNum, observed.blockedAt));
+  }
+
+  clearTargetBarrierOnStop(conversationId: string, { executionNum, observedAt }: { executionNum?: number; observedAt: string }): void {
+    this.#write(() => this.#db.prepare(`
+      DELETE FROM target_barriers WHERE conversation_id = ?
+        AND CASE WHEN execution_num IS NOT NULL AND ? IS NOT NULL THEN execution_num <= ? ELSE blocked_at <= ? END
+    `).run(conversationId, executionNum ?? null, executionNum ?? null, observedAt));
+  }
+
+  clearTargetBarrierAfterObservedRun(conversationId: string, observed = this.getTargetBarrier(conversationId)): void {
+    if (!observed) return;
+    this.#write(() => this.#db.prepare(`
+      DELETE FROM target_barriers
+      WHERE conversation_id = ? AND execution_num IS ? AND blocked_at = ? AND seen_running = 1
+    `).run(conversationId, observed.executionNum, observed.blockedAt));
+  }
+
   listTargetsWithQueuedEnvelopes(): string[] {
     return this.#db.prepare("SELECT DISTINCT to_conversation_id FROM envelopes WHERE status IN ('queued', 'dispatching')")
       .all().map(({ to_conversation_id }) => String(to_conversation_id));
@@ -345,9 +395,11 @@ export class GatewayDatabase {
           ORDER BY queue_order, created_at, message_id LIMIT 1
         ) AND (? IS NULL OR message_id = ?) AND NOT EXISTS (
           SELECT 1 FROM envelopes WHERE to_conversation_id = ? AND status = 'dispatching'
+        ) AND NOT EXISTS (
+          SELECT 1 FROM target_barriers WHERE conversation_id = ?
         )
         RETURNING ${ENVELOPE_FIELDS}
-      `).get(ownerId, claimedAt, conversationId, expectedMessageId ?? null, expectedMessageId ?? null, conversationId);
+      `).get(ownerId, claimedAt, conversationId, expectedMessageId ?? null, expectedMessageId ?? null, conversationId, conversationId);
       return row && this.#touchEnvelopes([row], claimedAt)[0];
     });
   }

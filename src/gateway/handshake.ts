@@ -6,13 +6,17 @@ import { join } from "node:path";
 import { z } from "zod";
 import { GATEWAY_TOKEN_PATTERN } from "./auth.js";
 
-const handshakeSchema = z.object({
+const MAX_PREVIOUS_TOKENS = 16;
+const credential = z.object({
   pid: z.number().int().positive(),
+  token: z.string().regex(GATEWAY_TOKEN_PATTERN),
+});
+const handshakeSchema = credential.extend({
   host: z.enum(["127.0.0.1", "localhost", "[::1]"]),
   port: z.number().int().min(1).max(65535),
-  token: z.string().regex(GATEWAY_TOKEN_PATTERN),
   version: z.string().min(1),
   startedAt: z.iso.datetime(),
+  previousTokens: z.array(credential).max(MAX_PREVIOUS_TOKENS).optional(),
 });
 
 export type GatewayHandshake = Readonly<z.infer<typeof handshakeSchema>>;
@@ -52,14 +56,31 @@ export function readHandshake(pluginDataDir: string): GatewayHandshake {
   return handshakeSchema.parse(JSON.parse(readFileSync(handshakePath(pluginDataDir), "utf8")));
 }
 
-export function readHandshakeToken(pluginDataDir: string): string | undefined {
+function isPidAlive(pid: number): boolean {
+  if (pid === process.pid) return true;
   try {
-    const previous = JSON.parse(readFileSync(handshakePath(pluginDataDir), "utf8")) as { token?: unknown } | null;
-    const token = previous?.token;
-    if (typeof token === "string" && GATEWAY_TOKEN_PATTERN.test(token)) return token;
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+export function readLivePreviousTokens(pluginDataDir: string, isAlive = isPidAlive): z.infer<typeof credential>[] {
+  let previous: GatewayHandshake;
+  try {
+    previous = readHandshake(pluginDataDir);
   } catch {
     // 缺失、不可读或损坏的旧握手不参与交接。
+    return [];
   }
+  const live = new Map<string, z.infer<typeof credential>>();
+  for (const { pid, token } of [previous, ...(previous.previousTokens ?? [])]) {
+    // 同一进程内也可运行多个实例，不能按 PID 去重。
+    if (!live.has(token) && isAlive(pid)) live.set(token, { pid, token });
+    if (live.size === MAX_PREVIOUS_TOKENS) break;
+  }
+  return [...live.values()];
 }
 
 export async function readHandshakeAsync(pluginDataDir: string, signal: AbortSignal): Promise<GatewayHandshake> {

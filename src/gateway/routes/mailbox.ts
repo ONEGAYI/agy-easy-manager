@@ -33,7 +33,7 @@ export function mailboxRoutes(mailbox: MailboxService): HttpRoute[] {
   return [
     { path: "/v1/messages/send", method: "POST", scope: "write", async run(context) {
       if (context.query.size) throw invalid();
-      return mailbox.sendMessage(parse(sendMessageInput, await readJsonBody(context)));
+      return mailbox.sendMessage(parse(sendMessageInput, await readJsonBody(context)), context.signal);
     } },
     { path: "/v1/queue", method: "GET", scope: "read", run({ query }) {
       return mailbox.manageQueue({ mode: "queue", ...parse(queueFilters, queryValues(query)) });

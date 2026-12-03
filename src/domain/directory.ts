@@ -18,7 +18,9 @@ const GUI_LABEL = new RegExp(
   + UUID_SOURCE + ')|<(' + UUID_SOURCE + ')>|"(' + UUID_SOURCE + ')")[ \\t]*(?:,[ \\t]*Title:[^\\r\\n]*)?$', "i",
 );
 const GUI_MENTION = new RegExp("^@\\[conversation\\][ \\t]+(?:[^\\r\\n]*[ \\t]+)?\\((" + UUID_SOURCE + ")\\)$", "i");
+const EXPLICIT_ID_SELECTOR = /^@\[conversation|Conversation ID[ \t]*:/i;
 const CONVERSATION_IDS = new RegExp(UUID_SOURCE, "gi");
+const PURE_ID_LIST = new RegExp(`^(?:${UUID_SOURCE}){2,}$`, "i");
 const hostPage = z.object({
   conversations: z.array(hostConversation).max(LS_PAGE_SIZE).default([]),
   nextPageToken: z.string().optional(),
@@ -33,10 +35,15 @@ function projectOf(conversation: HostConversation): string {
 
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 
+function hasMultipleSelectedIds(input: string): boolean {
+  if (!EXPLICIT_ID_SELECTOR.test(input)) return PURE_ID_LIST.test(input.replace(/[\s,;()[\]]/g, ""));
+  const ids = input.matchAll(CONVERSATION_IDS);
+  return !ids.next().done && !ids.next().done;
+}
+
 function lookupKey(identifier: string) {
   const trimmed = identifier.trim();
-  const ids = trimmed.matchAll(CONVERSATION_IDS);
-  if (!ids.next().done && !ids.next().done) {
+  if (hasMultipleSelectedIds(trimmed)) {
     throw new DomainError("INVALID_ARGUMENT", "请传入一个明确的 Conversation ID");
   }
   const value = trimmed.toLowerCase();

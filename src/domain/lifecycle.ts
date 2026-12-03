@@ -48,6 +48,8 @@ function deleteFailure(error: unknown): string {
 }
 
 export class ConversationLifecycle {
+  readonly #pendingAudits = new Set<Promise<void>>();
+
   constructor(
     private readonly host: AntigravityHost,
     private readonly directory: Directory,
@@ -155,18 +157,26 @@ export class ConversationLifecycle {
       }
     }
     const detail = { deletedIds, ...(failed.length > 0 && { failed }) };
+    // 停机不取消终态审计；只重试获取写锁，不重放已经发生的宿主删除。
+    const audit = this.database.withWriteLockRetry(() => {
+      this.database.appendAuditLog({
+        action: "delete_conversation", targetIds, detail: { phase: "result", intentAuditId, ...detail, outcomes },
+      });
+    }, AUDIT_WRITE_RETRY);
+    this.#pendingAudits.add(audit);
     try {
-      // 令牌与意图审计已经一起落库；这里只争取终态写锁，不重放宿主删除。
-      await this.database.withWriteLockRetry(() => {
-        this.database.appendAuditLog({
-          action: "delete_conversation", targetIds, detail: { phase: "result", intentAuditId, ...detail, outcomes },
-        });
-      }, AUDIT_WRITE_RETRY);
+      await audit;
     } catch (error) {
       this.options.onAuditError?.(intentAuditId, error);
       return { dryRun: false, ...detail, auditPendingId: intentAuditId };
+    } finally {
+      this.#pendingAudits.delete(audit);
     }
     return { dryRun: false, ...detail };
+  }
+
+  async settlePendingAudits(): Promise<void> {
+    await Promise.allSettled(this.#pendingAudits);
   }
 
   async #preview(summaries: readonly ConversationSummary[]): Promise<DryRunTarget[]> {

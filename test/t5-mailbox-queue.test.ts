@@ -460,6 +460,43 @@ test("转录超过读取体积上限时，首行有效仍可立即发信和出�
     [immediate.messageId, queued.messageId]);
 });
 
+test("起轮探测越过 150 行或超长单行，发信和出队都只在真实 EOF 判定零轮", async (t) => {
+  const { fixture, gateway, call, setRunState } = await setup(t, { queuePollIntervalMs: 60_000 });
+  const checkpoints = Array.from({ length: 150 }, (_, step_index) =>
+    JSON.stringify({ step_index, type: step_index % 2 ? "GENERIC" : "CHECKPOINT" })).join("\n");
+  const oversized = JSON.stringify({ step_index: 0, type: "CHECKPOINT", content: "x".repeat(2 * 1024 * 1024) });
+  for (const [to, transcript] of [
+    [LOCAL, checkpoints + '\n{"step_index":150,"type":"USER_INPUT","source":"USER_EXPLICIT"}'],
+    [CROSS, oversized + '\r\n{"step_index":1,"type":"SYSTEM_MESSAGE","source":"SYSTEM"}\r\n'],
+  ]) {
+    fixture.writeTranscript(to, transcript);
+    const immediate = await call("send_message", { to, content: "起轮在前缀之后" });
+    assert.equal(immediate.deliveryStatus, "dispatched");
+    setRunState(to, "RUN_STATE_RUNNING");
+    const queued = await call("send_message", { to, content: "空闲后使用同一份转录" });
+    assert.equal(queued.deliveryStatus, "queued");
+    setRunState(to, "RUN_STATE_IDLE");
+    await gateway.mailbox.drainTarget(to);
+    assert.deepEqual(fixture.deliveries.filter(({ recipientId }) => recipientId === to)
+      .map(({ content }) => parseEnvelopeHeader(content)?.messageId), [immediate.messageId, queued.messageId]);
+  }
+  fixture.writeTranscript(EMPTY, oversized + '\n{"step_index":1,"type":"ERROR_MESSAGE"}');
+  await call("send_message", { to: EMPTY, content: "没有有效起轮" }, "UNINITIALIZED_CONVERSATION");
+  assert.equal(fixture.deliveries.length, 4);
+
+  const original = fixture.host.callConversationService;
+  fixture.host.callConversationService = async <TReq, TRes>(method: string, body: TReq, signal?: AbortSignal) => {
+    const snapshot = await original<TReq, TRes>(method, body, signal);
+    if (method === "GetConversation" && (body as { conversationId?: string }).conversationId === EMPTY) {
+      setRunState(EMPTY, "RUN_STATE_RUNNING");
+    }
+    return snapshot;
+  };
+  const starting = await call("send_message", { to: EMPTY, content: "首轮已开始但转录尚未更新" });
+  assert.equal(starting.deliveryStatus, "queued");
+  assert.equal(starting.targetRunState, "RUN_STATE_RUNNING");
+});
+
 test("关闭时在途派发停止等待，未确认的信封不自动重派", async (t) => {
   const { fixture, gateway, call, setRunState } = await setup(t, { queuePollIntervalMs: 60_000, shutdownTimeoutMs: 150 });
   setRunState(LOCAL, "RUN_STATE_RUNNING");

@@ -6,6 +6,7 @@ import { createServer, request } from "node:http";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -97,7 +98,7 @@ async function setup(t: TestContext, options: Partial<GatewayOptions> = {}) {
     assertNoCsrf(result.text);
     return { status: result.status, json: JSON.parse(result.text) as Payload };
   };
-  return { fixture, client, call, http };
+  return { fixture, gateway, client, call, http };
 }
 
 function readSqlite<T>(pluginDataDir: string, query: (db: DatabaseSync) => T): T {
@@ -480,6 +481,42 @@ for (const releaseAfterMs of [200, undefined]) {
     }
   });
 }
+
+test("停机等待已开始的删除终态审计落盘，绝不重放宿主删除", async (t) => {
+  const { fixture, gateway, call, http } = await setup(t, { shutdownTimeoutMs: 5 });
+  seedTargets(fixture);
+  const conversations = [FIRST];
+  const { confirmToken } = await call("delete_conversation", { conversations });
+  const lock = new DatabaseSync(join(fixture.pluginDataDir, "gateway.sqlite"));
+  const deleted = Promise.withResolvers<void>();
+  const original = fixture.host.callConversationService;
+  fixture.host.callConversationService = async <TReq, TRes>(method: string, body: TReq, signal?: AbortSignal) => {
+    const response = await original<TReq, TRes>(method, body, signal);
+    if (method === "DeleteConversation") {
+      lock.exec("BEGIN IMMEDIATE");
+      deleted.resolve();
+    }
+    return response;
+  };
+  const confirmed = http("POST", DELETE_PATH, { conversations, confirmToken }).catch(() => undefined);
+  try {
+    await Promise.race([deleted.promise, confirmed.then(() => { throw new Error("删除请求未进入终态阶段"); })]);
+    const release = delay(340).then(() => lock.exec("COMMIT"));
+    await delay(14);
+    assert.ok(!fixture.conversations.some(({ id }) => id === FIRST));
+    const auditAfterShutdown = gateway.close().then(() => readSqlite(fixture.pluginDataDir, (db) =>
+      db.prepare("SELECT detail_json FROM audit_logs ORDER BY id").all()
+        .map(({ detail_json }) => JSON.parse(String(detail_json)))));
+    const [audits] = await Promise.all([auditAfterShutdown, release, confirmed]);
+    assert.deepEqual(audits, [
+      { phase: "intent", status: "in_progress" },
+      { phase: "result", intentAuditId: 1, deletedIds: [FIRST], outcomes: [{ id: FIRST, status: "deleted" }] },
+    ]);
+    assert.equal(fixture.conversationCalls.filter(({ method }) => method === "DeleteConversation").length, 1);
+  } finally {
+    lock.close();
+  }
+});
 
 test("T4 MCP 三工具 description 与参数短注逐字匹配文案契约", async (t) => {
   const { client } = await setup(t);

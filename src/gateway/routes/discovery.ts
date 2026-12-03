@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { Directory } from "../../domain/directory.js";
 import { conversationFilters, projectAliasInput, projectFilters, projectIdInput } from "../../domain/discovery-contract.js";
 import { DomainError } from "../../domain/errors.js";
+import type { Redactor } from "../../security/redaction.js";
 import type { GatewayDatabase } from "../../state/database.js";
 import { hasBody, readJsonBody, type HttpRoute } from "./http.js";
 
@@ -51,6 +52,7 @@ function queryValues(query: URLSearchParams, conversations = false): Record<stri
 export function discoveryRoutes(
   directory: Directory,
   database: Pick<GatewayDatabase, "listProjectAliases" | "setProjectAlias" | "removeProjectAlias">,
+  redactText: Redactor["text"],
 ): HttpRoute[] {
   return [
     { path: "/v1/projects", method: "GET", scope: "read", async run({ query, signal }) {
@@ -64,6 +66,7 @@ export function discoveryRoutes(
     } },
     { path: aliasPath, method: "PUT", scope: "write", async run(context) {
       const alias = decodeAlias(context.captures[0]);
+      if (redactText(alias) !== alias) throw invalid();
       const { projectId } = parse(aliasBody, await readJsonBody(context));
       return { alias: database.setProjectAlias(alias, projectId) };
     } },

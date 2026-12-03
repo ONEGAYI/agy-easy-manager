@@ -12,7 +12,7 @@ import { createRedactor } from "../security/redaction.js";
 import { GatewayDatabase } from "../state/database.js";
 import { VERSION } from "../version.js";
 import { issueGatewayToken, TokenRegistry, type ScopedToken } from "./auth.js";
-import { publishHandshake, readHandshakeToken, removeOwnedHandshake, type GatewayHandshake } from "./handshake.js";
+import { publishHandshake, readLivePreviousTokens, removeOwnedHandshake, type GatewayHandshake } from "./handshake.js";
 import { discoveryRoutes } from "./routes/discovery.js";
 import { hooksRoutes } from "./routes/hooks.js";
 import { hasBody, RequestBodyTooLarge, responseLifetime, type HttpRoute } from "./routes/http.js";
@@ -50,6 +50,7 @@ export type GatewayOptions = {
   shutdownTimeoutMs?: number;
   csrfToken?: string;
   scopedTokens?: readonly ScopedToken[];
+  isPidAlive?: (pid: number) => boolean;
   logger?: (line: string) => void;
   now?: () => number;
   mailboxOptions?: MailboxSafetyOptions;
@@ -81,6 +82,7 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
   const probes = new AbortController();
   let db: GatewayDatabase | undefined;
   let mailbox: MailboxService | undefined;
+  let lifecycle: ConversationLifecycle | undefined;
   let server: Server | undefined;
   let published = false;
 
@@ -88,10 +90,12 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
     try {
       const closing = server?.listening ? closeServer(server, probes, shutdownTimeoutMs) : undefined;
       if (!closing) probes.abort();
-      await Promise.all([closing, shutdownSearchWorkers(probes.signal)]);
+      const results = await Promise.allSettled([closing, shutdownSearchWorkers(probes.signal)]);
+      const failed = results.find((result) => result.status === "rejected");
+      if (failed) throw failed.reason;
     } finally {
       try {
-        await mailbox?.settleDispatches();
+        await Promise.allSettled([mailbox?.settleDispatches(), lifecycle?.settlePendingAudits()]);
         if (published) {
           await db?.withWriteLockRetry(() => {
             mailbox?.recoverInterruptedDispatches();
@@ -118,12 +122,17 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
     });
     mailbox = new MailboxService(host, directory, database, {
       ...options.mailboxOptions, signal: probes.signal,
+      redactText: redact.text,
       onError: (error) => log("Antigravity mailbox failed", error),
     });
     mailbox.recoverInterruptedDispatches();
     const waitReplies = new WaitReplyCoordinator(host, directory, database, mailbox, {
       signal: probes.signal,
       onError: (error) => log("Antigravity lifecycle check failed", error),
+    });
+    lifecycle = new ConversationLifecycle(host, directory, database, {
+      signal: probes.signal, now: options.now,
+      onAuditError: (id, error) => log("Delete result audit pending (intent audit " + id + ")", error),
     });
     const routes: HttpRoute[] = [
       { path: "/healthz", method: "GET", run: () => ({ status: "ok", version: VERSION, uptimeSec: uptimeSec() }) },
@@ -139,12 +148,9 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
           activeWaiters: waitReplies.activeWaiterCount,
         };
       } },
-      ...discoveryRoutes(directory, database),
+      ...discoveryRoutes(directory, database, redact.text),
       messageReadRoute(directory, host.appDataDir, redact.text, probes.signal),
-      ...lifecycleRoutes(new ConversationLifecycle(host, directory, database, {
-        signal: probes.signal, now: options.now,
-        onAuditError: (id, error) => log("Delete result audit pending (intent audit " + id + ")", error),
-      })),
+      ...lifecycleRoutes(lifecycle),
       ...mailboxRoutes(mailbox),
       ...hooksRoutes(waitReplies),
     ];
@@ -233,18 +239,21 @@ export async function startGateway(options: GatewayOptions): Promise<RunningGate
     const address = server.address();
     if (address === null || typeof address === "string") throw new Error("Gateway TCP address unavailable");
 
-    const handshake: GatewayHandshake = Object.freeze({
-      pid: process.pid,
-      host: GATEWAY_HOST,
-      port: address.port,
-      token,
-      version: VERSION,
-      startedAt: new Date().toISOString(),
-    });
-    database.withWriteLock(() => {
-      redact.addSecrets([readHandshakeToken(pluginDataDir)]);
+    const handshake: GatewayHandshake = database.withWriteLock(() => {
+      const previousTokens = readLivePreviousTokens(pluginDataDir, options.isPidAlive);
+      redact.addSecrets(previousTokens.map((entry) => entry.token));
+      const handshake = Object.freeze({
+        pid: process.pid,
+        host: GATEWAY_HOST,
+        port: address.port,
+        token,
+        version: VERSION,
+        startedAt: new Date().toISOString(),
+        ...(previousTokens.length > 0 && { previousTokens }),
+      });
       publishHandshake(pluginDataDir, handshake);
       published = true;
+      return handshake;
     });
     waitReplies.startPolling(options.queuePollIntervalMs);
     let closing: Promise<void> | undefined;

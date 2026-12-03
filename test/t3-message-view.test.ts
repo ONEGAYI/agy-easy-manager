@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import fs, { mkdirSync, truncateSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { parseTranscriptTurns, readMessageView, readTranscriptTurns } from "#app/domain/message-view";
+import { hasInitializedTurnPrefix, parseTranscriptTurns, readMessageView, readTranscriptTurns } from "#app/domain/message-view";
 import { startGateway, type RunningGateway } from "#app/gateway/server";
 import { readAgentCopySpec } from "./fixtures/agent-copy-spec.js";
 import { assertNoCsrf, createFakeAntigravityHost, createFixtureDirectories, FAKE_CSRF_TOKEN } from "./fixtures/fake-antigravity-host.js";
@@ -131,7 +131,7 @@ test("T3 通过 Stdio MCP 与真实 Gateway 读取跨 Project 的三层 Message 
   fixture.workspaces.set(PROJECT, { workspaceUris: ["file:///D:/T3/remote"] });
   writeTranscripts(fixture.appDataDir, TARGET, [...data.compact, '{"step_index":999'], data.full);
   writeTranscripts(fixture.appDataDir, NO_STEPS, ["", "{not-json", '{"type":"CHECKPOINT"}']);
-  const readToken = "t3-reader";
+  const readToken = "t3/reader";
   const writeToken = "t3-writer";
   const live = gateway = await startGateway({
     pluginDataDir: fixture.pluginDataDir, host: fixture.host, csrfToken: FAKE_CSRF_TOKEN,
@@ -218,9 +218,8 @@ test("T3 通过 Stdio MCP 与真实 Gateway 读取跨 Project 的三层 Message 
 
   await t.test("step 优先取完整原文，脱敏后分页，完整文件缺步时回退", async () => {
     const raw = data.full[data.drillIndex];
-    const canonical = JSON.stringify(JSON.parse(raw));
-    const chars = [...masked(canonical)];
-    const limit = [...canonical.slice(0, canonical.indexOf(FAKE_CSRF_TOKEN))].length + 4;
+    const chars = [...masked(raw)];
+    const limit = [...raw.slice(0, raw.indexOf(FAKE_CSRF_TOKEN))].length + 4;
     const args = { mode: "step", stepIndex: data.drillIndex, limit };
     const identity = { conversationId: TARGET, projectId: PROJECT, stepIndex: data.drillIndex,
       sourceFile: "transcript_full.jsonl", totalChars: chars.length };
@@ -238,13 +237,14 @@ test("T3 通过 Stdio MCP 与真实 Gateway 读取跨 Project 的三层 Message 
     });
   });
 
-  await t.test("L2 跨页前遮蔽 Unicode 转义的 CSRF 和 Bearer，包括嵌套值与键名", async () => {
+  await t.test("L2 跨页前遮蔽转义凭证，逐字保留大整数和原始 JSON 格式", async () => {
     const token = live.handshake.token;
     const escape = (secret: string) => [...secret].map((char) => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0")).join("");
-    const row = JSON.stringify({
-      step_index: 900, type: "GENERIC", content: [FAKE_CSRF_TOKEN, { [token]: token }],
-      nested: { [FAKE_CSRF_TOKEN]: token },
-    }).replaceAll(FAKE_CSRF_TOKEN, escape(FAKE_CSRF_TOKEN)).replaceAll(token, escape(token));
+    const prefix = String.raw`  { "step_index" : 900, "type" : "GENERIC", "large": 9007199254740993, "precise": 1.2300e+02, "kept": "\u672a\/x", "on": true, `;
+    const row = prefix + `"content": ["${escape(FAKE_CSRF_TOKEN)}", { "${escape(token)}": "${escape(token)}" }], `
+      + `"nested" : { "${escape(FAKE_CSRF_TOKEN)}":"${escape(token)}" }, "scoped": "${readToken.replaceAll("/", "\\/")}" } \t `;
+    const expected = prefix + '"content": ["[REDACTED]", { "[REDACTED]": "[REDACTED]" }], '
+      + '"nested" : { "[REDACTED]":"[REDACTED]" }, "scoped": "[REDACTED]" } \t ';
     writeTranscripts(fixture.appDataDir, TARGET, data.compact, [...data.full, row]);
     let content = "", offset = 0;
     for (;;) {
@@ -256,10 +256,8 @@ test("T3 通过 Stdio MCP 与真实 Gateway 读取跨 Project 的三层 Message 
       }
       assert.equal(page.nextOffset, offset += 11);
     }
-    assert.deepEqual(JSON.parse(content), {
-      step_index: 900, type: "GENERIC", content: ["[REDACTED]", { "[REDACTED]": "[REDACTED]" }],
-      nested: { "[REDACTED]": "[REDACTED]" },
-    });
+    assert.match(content, /"large": 9007199254740993\b/, "大整数不能经浮点数重序列化");
+    assert.ok(content === expected, "分页拼接仅允许改动命中凭证的字符串字面量");
     const malformed = `{"step_index":901,"type":"GENERIC","content":"${escape(FAKE_CSRF_TOKEN)} / ${token}`;
     writeTranscripts(fixture.appDataDir, TARGET, data.compact, [...data.full, row, malformed]);
     assert.equal((await read({ mode: "step", stepIndex: 901 })).content,
@@ -358,6 +356,38 @@ test("转录拒绝超大单行与超大文件；L2 命中首行也不能绕过�
   };
   await assert.rejects(readMessageView({ conversation: TARGET, mode: "step", stepIndex: 0 }, source),
     { code: "TRANSCRIPT_LIMIT_EXCEEDED", message: /文件.*上限/ });
+});
+
+test("起轮扫描未到 EOF 时传播可重试 I/O 错误，取消也不返回零轮", async (t) => {
+  const { appDataDir, remove } = createFixtureDirectories();
+  t.after(remove);
+  const transcript = join(appDataDir, "brain", TARGET, ".system_generated", "logs", "transcript.jsonl");
+  const rows = Array(512).fill('{"step_index":0,"type":"CHECKPOINT"}');
+  writeTranscripts(appDataDir, TARGET, rows);
+  const original = fs.createReadStream;
+  const controller = new AbortController();
+  const cancelled = new Error("取消起轮探测");
+  let reading: ReturnType<typeof original> | undefined;
+  const mock = t.mock.method(fs, "createReadStream", (...[path, options]: Parameters<typeof original>) => {
+    if (path !== transcript || !options || typeof options === "string") return original(path, options);
+    if (!options.signal) {
+      unlinkSync(transcript); // 模拟文件在 stat 成功后、打开前被宿主轮替。
+      return original(path, options);
+    }
+    reading = original(path, { ...options, highWaterMark: 256 });
+    reading.once("data", () => controller.abort(cancelled));
+    return reading;
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(hasInitializedTurnPrefix(appDataDir, TARGET), { code: "GATEWAY_UNAVAILABLE" });
+    writeTranscripts(appDataDir, TARGET, rows);
+    await assert.rejects(hasInitializedTurnPrefix(appDataDir, TARGET, { signal: controller.signal }), (error) => error === cancelled);
+    await t.waitFor(() => assert.equal(reading?.closed, true));
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("HTTP 请求断连关闭在读转录流，不继续扫描剩余内容", { timeout: 5_000 }, async (t) => {

@@ -179,6 +179,19 @@ test("T2 Stdio：别名 upsert、排序、重启保留、删除和输入约束",
   ]) await call("manage_project_alias", args, "INVALID_ARGUMENT");
 });
 
+test("Project Alias 不会把已知 Bearer 作为任意文本落库", async (t) => {
+  const { fixture, gateway, http } = await setup(t);
+  const alias = "凭证 " + gateway.handshake.token;
+  const response = await http("PUT", "/v1/project-aliases/" + encodeURIComponent(alias), WRITE_TOKEN, JSON.stringify({ projectId: WIN }));
+  const state = new GatewayDatabase(fixture.pluginDataDir);
+  try {
+    assert.equal(response.status, 400);
+    assert.equal(state.countProjectAliases(), 0);
+  } finally {
+    state.close();
+  }
+});
+
 test("T2 Stdio：聚合活跃项目、跨平台工作区、同名消歧与搜索", async (t) => {
   const { fixture, call } = await setup(t);
   seed(fixture);
@@ -309,7 +322,22 @@ test("普通标题内的 Conversation ID 不改写寻址；短前缀与精确标
   assert.deepEqual(ids(await call("list_conversations", { query: PRIMARY })), [PRIMARY]);
 });
 
-test("多重 GUI ID（含重复）在解析、检索和改标注前一律拒绝", async (t) => {
+test("自然包含两个 UUID 的标题和摘要可以寻址、子串检索和更新", async (t) => {
+  const { fixture, call } = await setup(t);
+  const title = `对比 ${FIRST} 与 ${SECOND} 的日志`;
+  const summary = `收到 ${FIRST} 和 ${SECOND} 的输出`;
+  fixture.conversations = [{ id: PRIMARY, annotations: { title }, state: { summary } }];
+  const directory = new Directory(fixture.host, { listProjectAliases: () => [] });
+  assert.equal((await directory.resolveConversation(title)).id, PRIMARY);
+  for (const query of [title, `${FIRST} 与 ${SECOND}`, summary]) {
+    assert.deepEqual(ids(await call("list_conversations", { query })), [PRIMARY]);
+  }
+  const updated = await call("update_conversation", { conversation: title, pinned: true });
+  assert.equal(updated.id, PRIMARY);
+  assert.equal(updated.pinned, true);
+});
+
+test("多重显式 GUI ID（含重复）和纯 ID 列表在解析、检索和改标注前拒绝", async (t) => {
   const { fixture, call } = await setup(t);
   seed(fixture);
   const directory = new Directory(fixture.host, { listProjectAliases: () => [] });
@@ -318,6 +346,8 @@ test("多重 GUI ID（含重复）在解析、检索和改标注前一律拒绝"
     `@[conversation] (${FIRST}) (${FIRST.toUpperCase()})`,
     `Conversation ID: <${FIRST}>, Title: 另一个 Conversation ID: ${SECOND}`,
     `(${FIRST}) (${SECOND})`,
+    `${FIRST}, ${SECOND}`,
+    `[${FIRST};\n${SECOND}]`,
   ]) {
     await assert.rejects(directory.resolveConversation(reference), { code: "INVALID_ARGUMENT" });
     await call("list_conversations", { query: reference }, "INVALID_ARGUMENT");
